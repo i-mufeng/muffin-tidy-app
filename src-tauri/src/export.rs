@@ -816,8 +816,10 @@ mod tests {
     impl Library {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let src = temp.path().join("input");
-            let dst = temp.path().join("output");
+            // Match the scanner and validate_target even when TEMP contains an 8.3 alias.
+            let root = dunce::canonicalize(temp.path()).unwrap();
+            let src = root.join("input");
+            let dst = root.join("output");
             fs::create_dir(&src).unwrap();
             fs::create_dir(&dst).unwrap();
             let opts = ExportOptions {
@@ -860,6 +862,40 @@ mod tests {
         fn output(&self, stem: &str) -> PathBuf {
             self.dst.join("2024/02").join(stem)
         }
+    }
+
+    #[test]
+    fn scanned_files_export_from_an_aliased_directory_without_allowing_overlap() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("input");
+        let dst = temp.path().join("output");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("image.jpg"), b"photo").unwrap();
+        let selected = dst.join("..").join("input");
+        let direct = dunce::canonicalize(&src).unwrap();
+        assert!(validate_target(&selected, &direct).is_err());
+        let mut scan = scanner::scan_with_warnings(&selected, || false, |_| {}).unwrap();
+        assert_eq!(scan.files.len(), 1);
+        let file = scan.files.pop().unwrap();
+        assert_eq!(Path::new(&file.source_path), direct.join("image.jpg"));
+        let item = ExportItem {
+            source_path: file.source_path,
+            media_type: file.media_type,
+            revision: file.revision,
+            capture_time: file.capture_time,
+            video_path: file.video_path,
+        };
+        let opts = ExportOptions {
+            source_dir: selected.to_str().unwrap().into(),
+            target: dst.to_str().unwrap().into(),
+            organize_by_date: false,
+            dedup: true,
+            dry_run: false,
+        };
+        let result = run(&[item], &opts, |_| {}).unwrap();
+        assert_eq!(result.copied_files, 1, "{:?}", result.errors);
+        assert_eq!(fs::read(dst.join("image.jpg")).unwrap(), b"photo");
     }
 
     #[test]
