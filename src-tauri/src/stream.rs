@@ -10,11 +10,11 @@ use tauri::http::{header, Method, Request, Response};
 
 const MAX_CHUNK: u64 = 2 * 1024 * 1024;
 
-fn empty(code: u16) -> Response<Vec<u8>> {
+pub(crate) fn empty(code: u16) -> Response<Vec<u8>> {
     Response::builder().status(code).body(Vec::new()).unwrap()
 }
 
-fn mime(path: &Path) -> &'static str {
+pub(crate) fn mime(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|s| s.to_str())
@@ -67,7 +67,7 @@ fn handle(req: &Request<Vec<u8>>, embedded: bool) -> Result<Response<Vec<u8>>, u
     Ok(response)
 }
 
-fn read_slice(
+pub(crate) fn read_slice(
     req: &Request<Vec<u8>>,
     file: &mut File,
     base: u64,
@@ -87,7 +87,13 @@ fn read_slice(
     }
     let range = req.headers().get(header::RANGE);
     let (start, length) = if let Some(value) = range {
-        let ranges = HttpRange::parse_bytes(value.as_bytes(), len).unwrap_or_default();
+        let ranges = if value.as_bytes().contains(&b',')
+            || req.headers().get_all(header::RANGE).iter().count() > 1
+        {
+            Vec::new()
+        } else {
+            HttpRange::parse_bytes(value.as_bytes(), len).unwrap_or_default()
+        };
         match ranges.as_slice() {
             [r] if r.start < len && r.length > 0 => (r.start, r.length.min(MAX_CHUNK)),
             _ => {
@@ -143,6 +149,7 @@ mod tests {
         for invalid in [
             "bytes=9-",
             "bytes=0-1,7-8",
+            "bytes=0-1,9-",
             "bytes=-0",
             "bytes=4-3",
             "wrong",

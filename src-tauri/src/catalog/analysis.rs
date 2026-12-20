@@ -127,7 +127,7 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
     }
     let query: Query = value(req, "query")?;
     if action == "analyze" {
-        let control = Progress::begin(field(req, "session")?, op()?);
+        let control = Progress::begin(field(req, "session")?, op()?)?;
         let rows = update(req, |cat| {
             Ok(cat
                 .matching(&query)?

@@ -542,6 +542,9 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("mtidy-video", |_, req, res| {
             stream::serve(req, false, res)
         })
+        .register_asynchronous_uri_scheme_protocol("mtidy-catalog", |_, req, res| {
+            catalog::motion::serve(req, res)
+        })
         .invoke_handler(tauri::generate_handler![
             catalog::catalog_call,
             catalog::catalog_cancel,

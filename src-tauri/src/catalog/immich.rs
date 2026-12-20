@@ -22,9 +22,8 @@ const REQUIRED: &[&str] = &[
     "albumAsset.create",
     "sharedLink.read",
 ];
-const CONTRACT: &str = "immich-4.0.0-openapi-66642ce25d2f";
+const CONTRACT: &str = "immich-4.0.0-openapi-66642ce25d2f-motion1";
 // v4.0.0 alone was exercised on two independent databases and media volumes.
-// This never enables a dynamic pair or an unknown protocol.
 const VERIFIED_RESTORE: bool = true;
 
 fn normalize(input: &str) -> Result<String> {
@@ -222,6 +221,68 @@ fn links_private(links: &Value, account: &str, id: &str, ids: &[String]) -> Repl
     Ok(private)
 }
 
+// Immich 4 can automatically re-link an existing video during metadata
+// extraction. A known camera ID must never be sent as the public pair ID.
+fn supported_motion(kind: &Kind, parts: &[Part]) -> bool {
+    let jpeg = |p: &Part| matches!(p.ext.as_str(), "jpg" | "jpeg");
+    let sha = |s: &str, len| s.len() == len && s.bytes().all(|v| v.is_ascii_hexdigit());
+    for p in parts {
+        if p.bytes == 0 || !sha(&p.sha1, 40) || !sha(&p.sha256, 64) {
+            return false;
+        }
+        match (
+            &p.content_id,
+            &p.publication_cid,
+            &p.original_sha1,
+            &p.published_sha256,
+        ) {
+            (None, None, None, None) => {}
+            (Some(original), Some(public), Some(wire), Some(local))
+                if valid_id(original).is_ok()
+                    && valid_id(public).is_ok()
+                    && !original.eq_ignore_ascii_case(public)
+                    && sha(wire, 40)
+                    && !wire.eq_ignore_ascii_case(&p.sha1)
+                    && sha(local, 64)
+                    && !local.eq_ignore_ascii_case(&p.sha256) => {}
+            _ => return false,
+        }
+    }
+    match (kind, parts) {
+        (Kind::Embedded, [p]) => {
+            p.role == "embedded"
+                && jpeg(p)
+                && p.content_id.is_none()
+                && p.embedded_motion_sha1
+                    .as_deref()
+                    .is_some_and(|s| sha(s, 40))
+                && p.embedded_motion_sha256
+                    .as_deref()
+                    .is_some_and(|s| sha(s, 64))
+        }
+        (Kind::Live | Kind::Huawei, [photo, video]) => {
+            photo.role == "still"
+                && video.role == "motion"
+                && (jpeg(photo) || matches!(photo.ext.as_str(), "heic" | "heif"))
+                && matches!(
+                    (kind, video.ext.as_str()),
+                    (Kind::Live, "mov") | (Kind::Huawei, "mp4")
+                )
+                && parts
+                    .iter()
+                    .all(|p| p.embedded_motion_sha1.is_none() && p.embedded_motion_sha256.is_none())
+                && photo.file_id != video.file_id
+                && match (&photo.content_id, &video.content_id) {
+                    (Some(a), Some(b)) => {
+                        a.eq_ignore_ascii_case(b) && photo.publication_cid == video.publication_cid
+                    }
+                    _ => true,
+                }
+        }
+        _ => false,
+    }
+}
+
 impl Transport for Immich {
     fn endpoint(&self) -> &Endpoint {
         &self.endpoint
@@ -296,7 +357,13 @@ impl Transport for Immich {
                 contract: CONTRACT.into(),
                 isolated: self.isolated,
                 server_restore_verified: VERIFIED_RESTORE,
-                supported: vec![Kind::Photo, Kind::Video],
+                supported: vec![
+                    Kind::Photo,
+                    Kind::Video,
+                    Kind::Live,
+                    Kind::Huawei,
+                    Kind::Embedded,
+                ],
             }
         } else {
             Compatibility::default()
@@ -311,6 +378,10 @@ impl Transport for Immich {
             albums,
             compatibility,
         })
+    }
+    fn dynamic_clear(&mut self, kind: &Kind, parts: &[Part]) -> Reply<bool> {
+        self.require_contract()?;
+        Ok(supported_motion(kind, parts))
     }
     fn check(&mut self, items: &[Check]) -> Reply<Vec<Checked>> {
         self.require_contract()?;
@@ -403,6 +474,11 @@ impl Transport for Immich {
             && a["isArchived"] == false
             && matches!(a["visibility"].as_str(), Some("timeline" | "hidden"));
         Ok(RemoteAsset {
+            video: match required(&a, "type")? {
+                "IMAGE" => false,
+                "VIDEO" => true,
+                _ => return Err(Failure::Unsupported),
+            },
             remote_id: required(&a, "id")?.into(),
             owner_id: required(&a, "ownerId")?.into(),
             sha1: hex::encode(bytes),
@@ -438,7 +514,12 @@ impl Transport for Immich {
     }
 }
 
-pub(super) fn handle(registry: &mut Registry, req: &Value, action: &str) -> Result<Value> {
+pub(super) fn handle(
+    registry: &mut Registry,
+    req: &Value,
+    action: &str,
+    pending: Option<Progress>,
+) -> Result<Value> {
     registry.session(req)?;
     let session = registry.current.as_mut().context("会话已失效")?;
     let cat = &mut session.catalog;
@@ -493,7 +574,7 @@ pub(super) fn handle(registry: &mut Registry, req: &Value, action: &str) -> Resu
             to_value(cat.cancel_publication(op()?, plan()?, req["item_id"].as_str())?)?
         }
         "publish_advance" => {
-            let control = Progress::begin(&session.token, op()?);
+            let control = pending.context("未登记发布操作")?;
             let key = plan()?;
             let job = cat.publication(key)?;
             let endpoint = cat

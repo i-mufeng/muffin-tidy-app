@@ -81,6 +81,17 @@ fn unknown_contract_cannot_send_even_a_checksum() {
 #[test]
 #[ignore = "requires a throwaway Immich instance and synthetic video"]
 fn isolated_publication() -> Result<()> {
+    exercise_immich(false, false)
+}
+
+#[test]
+#[ignore = "requires a disposable Immich server and synthetic pairs"]
+fn isolated_motion_publication() -> Result<()> {
+    exercise_immich(true, false)?;
+    exercise_immich(true, true)
+}
+
+fn exercise_immich(motion: bool, collision: bool) -> Result<()> {
     let port: u16 = std::env::var("MUFFIN_TEST_IMMICH_PORT")?.parse()?;
     let mut client = Immich::new(
         Endpoint {
@@ -96,25 +107,52 @@ fn isolated_publication() -> Result<()> {
     let src = tempfile::tempdir()?;
     let media = tempfile::tempdir()?;
     let path = dunce::canonicalize(src.path())?;
-    let video = std::env::var("MUFFIN_SYNTHETIC_CLIP")?;
-    std::fs::copy(video, path.join("clip.mp4"))?;
-    let img =
-        image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([x as u8, y as u8, (x + y) as u8]));
-    img.save(path.join("still.jpg"))?;
-    let mut total = 2;
-    if let Some(extra) = std::env::var_os("MUFFIN_SYNTHETIC_FORMATS") {
-        for (name, destination) in [
-            ("ordinary.heic", "camera.heic"),
-            ("ordinary.mov", "video.mov"),
-        ] {
-            std::fs::copy(
-                std::path::Path::new(&extra).join(name),
-                path.join(destination),
-            )?;
+    let total = if motion {
+        let inputs = std::path::PathBuf::from(std::env::var("MUFFIN_SYNTHETIC_MOTION")?);
+        if collision {
+            for name in ["other.jpg", "other.mov"] {
+                std::fs::copy(inputs.join("collision").join(name), path.join(name))?;
+            }
+            1
+        } else {
+            for name in [
+                "paired.jpg",
+                "paired.mov",
+                "heic.heic",
+                "heic.mov",
+                "huawei.jpg",
+                "huawei.mp4",
+                "apple.jpg",
+                "apple.mov",
+                "13.jpg",
+                "14.jpg",
+            ] {
+                std::fs::copy(inputs.join("selected").join(name), path.join(name))?;
+            }
+            6
         }
-        img.save(path.join("ordinary.png"))?;
-        total += 3;
-    }
+    } else {
+        let video = std::env::var("MUFFIN_SYNTHETIC_CLIP")?;
+        std::fs::copy(video, path.join("clip.mp4"))?;
+        let img =
+            image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([x as u8, y as u8, (x + y) as u8]));
+        img.save(path.join("still.jpg"))?;
+        let mut total = 2;
+        if let Some(extra) = std::env::var_os("MUFFIN_SYNTHETIC_FORMATS") {
+            for (name, destination) in [
+                ("ordinary.heic", "camera.heic"),
+                ("ordinary.mov", "video.mov"),
+            ] {
+                std::fs::copy(
+                    std::path::Path::new(&extra).join(name),
+                    path.join(destination),
+                )?;
+            }
+            img.save(path.join("ordinary.png"))?;
+            total += 3;
+        }
+        total
+    };
     let mut cat = Catalog::create(root.path(), media.path())?;
     let batch = cat
         .inventory_source(&id(), &path, &Default::default())?
@@ -122,8 +160,32 @@ fn isolated_publication() -> Result<()> {
     cat.start_import(&id(), &batch, &path)?;
     cat.assemble(&batch)?;
     let assets = cat.matching(&Query::default())?;
-    assert_eq!(assets.len(), total);
-    for a in assets {
+    assert_eq!(
+        assets.len(),
+        total,
+        "roles: {:?}",
+        assets
+            .iter()
+            .map(|a| (
+                &a.state,
+                a.members
+                    .iter()
+                    .map(|m| (&m.name, &m.role))
+                    .collect::<Vec<_>>()
+            ))
+            .collect::<Vec<_>>()
+    );
+    for mut a in assets {
+        if motion && a.state != "complete" {
+            a = cat.revise_assets(
+                &id(),
+                &[Revision {
+                    asset_id: a.asset_id,
+                    asset_rev: a.asset_rev,
+                    decision_rev: a.decision_rev,
+                }],
+            )?;
+        }
         cat.apply_decision(
             &id(),
             &[Change {
@@ -160,9 +222,33 @@ fn isolated_publication() -> Result<()> {
         for item in &preview.items {
             ensure!(item.blocked.is_none(), "blocked {:?}", item.blocked);
         }
+        if motion && !collision {
+            for (kind, count) in [(Kind::Live, 3), (Kind::Huawei, 1), (Kind::Embedded, 2)] {
+                assert_eq!(
+                    preview
+                        .items
+                        .iter()
+                        .filter(|item| item.kind.as_ref() == Some(&kind))
+                        .count(),
+                    count
+                );
+            }
+            assert_eq!(
+                preview
+                    .items
+                    .iter()
+                    .flat_map(|c| &c.parts)
+                    .filter(|p| p.publication_cid.is_some())
+                    .count(),
+                2
+            );
+            for item in &preview.items {
+                assert!(supported_motion(item.kind.as_ref().unwrap(), &item.parts));
+            }
+        }
         cat.commit_publish(&id(), &preview.plan_id, &preview.digest)?;
         let mut verified = 0;
-        for _ in 0..40 {
+        for _ in 0..150 {
             let result = cat.advance_publication(&preview.plan_id, &mut client)?;
             let states = result
                 .items
@@ -170,6 +256,15 @@ fn isolated_publication() -> Result<()> {
                 .map(|s| (&s.state, &s.reason))
                 .collect::<Vec<_>>();
             eprintln!("round {n} {states:?}");
+            if collision {
+                assert_eq!(states[0].0, "needs_review");
+                return Ok(());
+            }
+            if n == 1 {
+                assert!(states
+                    .iter()
+                    .all(|(s, _)| !matches!(s.as_str(), "motion" | "upload")));
+            }
             ensure!(
                 !states
                     .iter()
@@ -181,6 +276,11 @@ fn isolated_publication() -> Result<()> {
                 .filter(|(s, _)| s.as_str() == "verified")
                 .count();
             if verified == total {
+                if motion {
+                    assert!(result.items.iter().all(|s| s.remote_id.is_some()
+                        && s.motion_id.is_some()
+                        && s.checked_at.is_some()));
+                }
                 break;
             }
             std::thread::sleep(Duration::from_millis(400));

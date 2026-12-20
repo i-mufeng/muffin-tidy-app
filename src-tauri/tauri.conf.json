@@ -24,8 +24,8 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; media-src 'self' blob: mtidy-video: mtidy-mphoto: http://mtidy-video.localhost http://mtidy-mphoto.localhost https://mtidy-video.localhost https://mtidy-mphoto.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'",
-      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 ws://127.0.0.1:1420; img-src 'self' data: blob:; media-src 'self' blob: mtidy-video: mtidy-mphoto: http://mtidy-video.localhost http://mtidy-mphoto.localhost; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: blob:; media-src 'self' blob: mtidy-catalog: http://mtidy-catalog.localhost https://mtidy-catalog.localhost mtidy-video: mtidy-mphoto: http://mtidy-video.localhost http://mtidy-mphoto.localhost https://mtidy-video.localhost https://mtidy-mphoto.localhost; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-src 'none'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 ws://127.0.0.1:1420; img-src 'self' data: blob:; media-src 'self' blob: mtidy-catalog: http://mtidy-catalog.localhost https://mtidy-catalog.localhost mtidy-video: mtidy-mphoto: http://mtidy-video.localhost http://mtidy-mphoto.localhost; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

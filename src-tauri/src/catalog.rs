@@ -2,6 +2,7 @@
 mod analysis;
 mod immich;
 mod inbox;
+pub(crate) mod motion;
 mod protection;
 #[cfg(test)]
 mod tests;
@@ -46,6 +47,7 @@ struct Session {
     edits: HashMap<String, FrozenEdits>,
     exports: HashMap<String, String>,
     protecting: std::collections::HashSet<String>,
+    playback: VecDeque<Arc<motion::Playback>>,
 }
 struct FrozenEdits {
     generation: u64,
@@ -59,18 +61,34 @@ struct Active {
     operation: String,
     cancelled: Arc<OnceLock<Revocation>>,
 }
-static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+static ACTIVE: Mutex<Vec<Active>> = Mutex::new(Vec::new());
 
 struct Progress(Arc<OnceLock<Revocation>>);
 impl Progress {
-    fn begin(session: &str, operation: &str) -> Self {
+    fn begin(session: &str, operation: &str) -> Result<Self> {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        ensure!(
+            !active
+                .iter()
+                .any(|a| a.session == session && a.operation == operation),
+            "该操作正在运行"
+        );
         let flag = Arc::new(OnceLock::new());
-        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active {
+        active.push(Active {
             session: session.into(),
             operation: operation.into(),
             cancelled: Arc::clone(&flag),
         });
-        Self(flag)
+        Ok(Self(flag))
+    }
+    fn pending_publish(req: &Value) -> Result<Option<Self>> {
+        if req["action"] == "publish_advance" {
+            return Ok(Some(Self::begin(
+                field(req, "session")?,
+                field(req, "operation_id")?,
+            )?));
+        }
+        Ok(None)
     }
     fn live(&self) -> bool {
         self.0.get().is_none()
@@ -79,12 +97,7 @@ impl Progress {
 impl Drop for Progress {
     fn drop(&mut self) {
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        if active
-            .as_ref()
-            .is_some_and(|a| Arc::ptr_eq(&self.0, &a.cancelled))
-        {
-            *active = None;
-        }
+        active.retain(|a| !Arc::ptr_eq(&self.0, &a.cancelled));
     }
 }
 
@@ -97,8 +110,8 @@ pub(super) fn catalog_cancel(
     if let Some(active) = ACTIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|p| p.session == session && p.operation == operation_id)
+        .iter()
+        .find(|p| p.session == session && p.operation == operation_id)
     {
         let _ = active
             .cancelled
@@ -296,6 +309,7 @@ impl Registry {
             edits: HashMap::new(),
             exports: HashMap::new(),
             protecting: Default::default(),
+            playback: VecDeque::new(),
         });
         Ok(info)
     }
@@ -325,6 +339,12 @@ impl Registry {
             self.grants.clear();
             return Ok(Value::Null);
         }
+        if action == "motion_release" {
+            let token = field(req, "token")?;
+            let session = self.current.as_mut().context("图库未打开")?;
+            session.playback.retain(|grant| grant.token != token);
+            return Ok(Value::Null);
+        }
         let op = || field(req, "operation_id");
         let batch = || field(req, "batch_id");
         let path = match action {
@@ -340,7 +360,7 @@ impl Registry {
         cat.check_roots()?;
         let response = match action {
             "portable_browse" | "portable_receive" | "portable_history" => {
-                let control = Progress::begin(&session.token, op()?);
+                let control = Progress::begin(&session.token, op()?)?;
                 portable::handle(cat, req, || !control.live(), &emit)?
             }
             "stats" => to_value(cat.stats()?)?,
@@ -351,7 +371,7 @@ impl Registry {
             "inventory" | "import" => {
                 let workspace = req["source"] == "workspace";
                 let device = device_source(&path)?;
-                let control = Progress::begin(&session.token, op()?);
+                let control = Progress::begin(&session.token, op()?)?;
                 let mut last = None::<Instant>;
                 let progress = |n| {
                     if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(120)) {
@@ -509,7 +529,7 @@ fn preview_path(registry: &Registry, req: &Value) -> Result<PathBuf> {
     cat.file_path(&member.file_id)
 }
 
-fn dispatch(app: tauri::AppHandle, req: Value) -> Result<Value> {
+fn dispatch(app: tauri::AppHandle, req: Value, pending: Option<Progress>) -> Result<Value> {
     let notify = |n: u64| {
         let _ = app.emit(
             "catalog-progress",
@@ -521,7 +541,7 @@ fn dispatch(app: tauri::AppHandle, req: Value) -> Result<Value> {
         | "analysis_crop") => analysis::handle(&req, name, notify),
         name if name.starts_with("protect_") => protection::handle(&req, name),
         name if name.starts_with("publish_") || name == "publications" => {
-            immich::handle(&mut *state()?, &req, name)
+            immich::handle(&mut *state()?, &req, name, pending)
         }
         "pick" => {
             let Some(folder) = app.dialog().file().blocking_pick_folder() else {
@@ -529,6 +549,7 @@ fn dispatch(app: tauri::AppHandle, req: Value) -> Result<Value> {
             };
             state()?.grant(&folder.into_path()?)
         }
+        "motion" => motion::authorize(&STATE, &req).map(Value::String),
         "preview" => {
             let _permit = ImagePermit::acquire();
             let path = preview_path(&*state()?, &req)?;
@@ -551,8 +572,11 @@ fn dispatch(app: tauri::AppHandle, req: Value) -> Result<Value> {
 
 #[tauri::command]
 pub(super) async fn catalog_call(app: tauri::AppHandle, request: Value) -> Result<Value, String> {
+    // Register before the worker queue and catalog lock. A cancellation
+    // arriving while the previous operation finishes must reach this call.
+    let pending = Progress::pending_publish(&request).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        dispatch(app, request).map_err(|e| format!("{e:#}"))
+        dispatch(app, request, pending).map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?

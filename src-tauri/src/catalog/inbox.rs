@@ -21,7 +21,7 @@ pub(super) fn handle(
         "receive_batch" => {
             let op = field(req, "operation_id")?;
             let key = value(req, "submission")?;
-            let control = Progress::begin(&session.token, op);
+            let control = Progress::begin(&session.token, op)?;
             let mut last = None::<Instant>;
             let receipt = cat.receive_inbox_with(op, &source, &key, |n| {
                 if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(120)) {

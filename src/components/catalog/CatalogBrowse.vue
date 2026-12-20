@@ -20,6 +20,8 @@
     <div v-if="page && page.total" class="workspace">
       <div v-if="large && asset" class="stage">
         <CatalogPhoto :asset="asset" large @dblclick="lib.panel = 'browse'" />
+        <CatalogMotion v-if="playback(asset)" :key="JSON.stringify([lib.session?.session, asset.asset_id, asset.asset_rev])"
+          :asset="asset" :standalone="playback(asset) === '视频'" />
         <button aria-label="上一张" :disabled="lib.busy || !position" @click="move(-1)">‹</button>
         <button aria-label="下一张" :disabled="lib.busy || position + 1 >= page.total" @click="move(1)">›</button>
       </div>
@@ -31,6 +33,7 @@
             <span class="caption"><span>{{ nameOf(a) }}</span></span>
             <span class="badges">
               <b v-if="a.state !== 'complete'" class="lib-warning">{{ stateNames[a.state] }}</b>
+              <b v-if="playback(a)">{{ playback(a) }}</b>
               <b v-if="a.favorite || a.rating" class="lib-warning">{{ a.favorite ? "♥" : "" }} {{ a.rating ? a.rating + "★" : "" }}</b>
               <b v-if="a.members.length > 1">{{ a.members.length }} 件</b>
               <b v-if="a.decision !== 'pending'" :class="a.decision">{{ filters[a.decision] }}</b>
@@ -95,6 +98,7 @@ import { useEventListener } from "@vueuse/core";
 import { filters, roleNames, sizeText, stateNames, type Action, type Asset, type Filter, type Sort } from "../../lib/catalog";
 import { PAGE_SIZE, useCatalogStore } from "../../stores/catalog";
 import { useProjectStore } from "../../stores/project";
+import CatalogMotion from "./CatalogMotion.vue";
 import CatalogPhoto from "./CatalogPhoto.vue";
 const lib = useCatalogStore();
 const project = useProjectStore();
@@ -113,6 +117,15 @@ const actions = computed(() => [
   { key: "favorite", label: "切换收藏", tip: "F" },
 ] as const);
 const nameOf = (a: Asset) => a.members[0]?.name || a.asset_id;
+function playback(a: Asset) {
+  if (a.state !== "complete") return;
+  const raw = a.members.filter(m => m.role === "raw").length;
+  if (raw > 1) return;
+  const parts = a.members.filter(m => m.role !== "sidecar" && m.role !== "raw").map(m => m.role);
+  if (!raw && parts.length === 1 && parts[0] === "video") return "视频";
+  if (parts.length === 1 && parts[0] === "embedded") return "内嵌动态";
+  if (parts.length === 2 && parts.includes("still") && parts.includes("motion")) return "动态照片";
+}
 const control = (event: Event) => event.target as HTMLSelectElement;
 function filter(event: Event) { void lib.navigate(control(event).value as Filter); }
 function sort(event: Event) { void lib.navigate(lib.view.filter, 0, control(event).value as Sort); }
@@ -162,6 +175,7 @@ useEventListener(window, "keydown", event => {
   if (project.modalOpen || event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey) return;
   const target = event.target;
   if (target instanceof Element && target.closest("input, select, textarea, [contenteditable]")) return;
+  if (target instanceof HTMLVideoElement && event.key !== "Escape") return;
   const key = event.key.toLowerCase();
   if (event.ctrlKey || event.metaKey) {
     if (key === "z" && !event.repeat) { event.preventDefault(); lib.undo(); }

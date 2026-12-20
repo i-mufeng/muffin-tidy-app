@@ -24,9 +24,36 @@ try {
     }));
     let n = 0, seq = 0, binding, report, plan, stop;
     window.requests = [];
+    window.interrupts = [];
     window.mode = "retry";
+    window.motionLibrary = () => {
+      binding.probe.compatibility.supported = ["photo", "live", "huawei"];
+      assets.push({ ...assets[49], asset_id: "a50" });
+      ["live", "huawei", "embedded"].forEach((kind, i) => {
+        const asset = assets[48 + i];
+        const member = (role, ext) => ({
+          role, ext, name: kind + "." + ext, file_id: kind + "-" + role, bytes: 123, ordinal: 0, owner_ext: "",
+        });
+        Object.assign(asset, {
+          decision: "select", kind,
+          members: kind === "embedded" ? [member("embedded", "jpg")] :
+            [member("still", "heic"), member("motion", i === 0 ? "mov" : "mp4")],
+        });
+        if (kind !== "huawei") asset.members.push(member("raw", "dng"));
+      });
+      report = null;
+      window.mode = "motion";
+      window.enableEmbedded = () => binding.probe.compatibility.supported.push("embedded");
+    };
     mockIPC(async (cmd, args) => {
       if (cmd === "catalog_cancel") {
+        window.interrupts.push(structuredClone(args));
+        const attempts = window.interrupts.filter(s => s.operationId === args.operationId).length;
+        if (window.lateInterrupt) {
+          stop();
+          return new Promise((_, reject) => { window.rejectLate = () => reject("该操作未开始或已结束"); });
+        }
+        if (attempts === 1 || window.alwaysReject) throw new Error("该操作未开始或已结束");
         window.interrupt = args;
         stop();
         return;
@@ -45,7 +72,7 @@ try {
       if (r.action === "page") {
         const { offset, limit } = r.query;
         const items = assets.slice(offset, offset + limit);
-        return { seq, items, total: 50, selected: 2, review: 0, offset, focus_id: items[0].asset_id };
+        return { seq, items, total: assets.length, selected: assets.length - 48, review: 0, offset, focus_id: items[0].asset_id };
       }
       if (r.action === "publications") return report ? [structuredClone(report)] : [];
       if (r.action === "publish_targets") return binding ? [structuredClone(binding)] : [];
@@ -75,6 +102,18 @@ try {
             ],
           })),
         };
+        if (window.mode === "motion") {
+          for (const c of plan.items) {
+            const { kind, members } = assets.find(a => a.asset_id === c.asset_id);
+            c.kind = kind;
+            c.parts = members.filter(m => m.role !== "raw").map(({ name, ...m }) => ({
+              ...m, sha1: "wire", sha256: "local", modified_ms: 10, source_identity: "node",
+              ...(kind === "live" ? { publication_cid: "synthetic-pair-id", published_sha256: "copy", original_sha1: "original" } : {}),
+              ...(kind === "embedded" && !window.incomplete ? { embedded_motion_sha1: "motion-wire", embedded_motion_sha256: "motion-local" } : {}),
+            }));
+            if (kind === "live" && window.incomplete) c.parts.pop();
+          }
+        }
         window.plan = plan;
         return structuredClone(plan);
       }
@@ -97,15 +136,30 @@ try {
         } else if (window.mode === "complete") {
           if (item.state === "queued") item.state = "reconciling";
           else Object.assign(item, { state: "verified", reason: null, remote_id: "receipt", checked_at: 100 });
+          window.dropPrimary = () => { item.remote_id = null; };
         } else if (window.mode === "wait") {
-          await new Promise(resolve => { stop = resolve; window.started = r.operation_id; });
+          await new Promise(resolve => { stop = resolve; window.finishAdvance = resolve; window.started = r.operation_id; });
         } else if (window.mode === "paused") {
           for (const i of report.items) i.next_run = Math.floor(Date.now() / 1000) + 60;
           window.due = () => { for (const i of report.items) i.next_run = 0; };
+        } else if (window.mode === "motion") {
+          const [live, huawei, embedded] = report.items;
+          if (live.state === "queued") {
+            Object.assign(live, { state: "video_check", motion_id: "motion-live" });
+            for (const i of report.items) i.next_run = Math.floor(Date.now() / 1000) + 600;
+            window.due = () => { for (const i of report.items) i.next_run = 0; };
+            return structuredClone(report);
+          }
+          Object.assign(live, { state: "verified", remote_id: "still-live", motion_id: "motion-live", checked_at: 101 });
+          Object.assign(huawei, { state: "needs_review", reason: "不能重绑已有视频", motion_id: "motion-conflict" });
+          Object.assign(embedded, { state: "verified", remote_id: "still-embedded", motion_id: "motion-embedded", checked_at: 102 });
+          window.dropMotionId = () => { delete live.motion_id; };
+          window.dropCandidate = () => { embedded.item_id = "missing"; };
         }
         return structuredClone(report);
       }
       if (r.action === "publish_cancel") {
+        if (window.holdReceipt) await new Promise(resolve => { window.save = resolve; });
         for (const i of report.items) {
           if ((!r.item_id || r.item_id === i.item_id) && i.state !== "verified") {
             Object.assign(i, { state: "cancelled", revoked: true, reason: "已撤销授权" });
@@ -170,15 +224,28 @@ try {
   await click("继续发布与对账"); await idle();
   await page.getByText("receipt").waitFor();
   assert.equal((await log("publish_advance")).length, 3);
+  await page.evaluate(() => window.dropPrimary());
+  await click("刷新本地记录"); await idle();
+  await page.getByText("已核验 0 / 1 组").waitFor();
+  await page.getByText("发布回执不完整，请核对").waitFor();
   await field("目标相册").selectOption("mine");
   await field("发布范围").selectOption("page");
   await click("预演发布"); await idle();
   assert.deepEqual((await log("publish_plan")).at(-1).selected.map(a => a.asset_id), ["a48", "a49"]);
-  await page.evaluate(() => { window.mode = "wait"; });
+  await page.evaluate(() => { window.mode = "wait"; window.holdReceipt = true; });
   await page.getByLabel(/已逐项核对/).check();
   await click("确认并发布");
   await page.waitForFunction(() => window.started);
-  await button("撤销此项").first().click(); await idle();
+  // A second click in the same event loop must not replace the first scope.
+  await button("撤销此项").evaluateAll(buttons => { buttons[0].click(); buttons[1].click(); });
+  await page.waitForFunction(() => !!window.save);
+  await page.getByText(/正在撤销所选项/).waitFor();
+  assert(await button("整批撤销").evaluateAll(buttons => buttons.length === 2 && buttons.every(b => b.disabled)));
+  assert(await button("撤销此项").evaluateAll(buttons => buttons.length > 0 && buttons.every(b => b.disabled)));
+  assert(await button("正在撤销…").isDisabled());
+  assert(await page.evaluate(() => window.interrupts.length === 2 && window.interrupts.every(
+    s => s.session === "session" && s.operationId === window.started && s.itemId === "item0")));
+  await page.evaluate(() => { window.holdReceipt = false; window.save(); }); await idle();
   assert(await page.evaluate(() => window.interrupt.operationId === window.started && window.interrupt.itemId === "item0"));
   assert.equal((await log("publish_cancel")).at(-1).item_id, "item0");
   await page.evaluate(() => { window.started = null; window.interrupt = null; });
@@ -187,9 +254,36 @@ try {
   await page.waitForFunction(() => window.started);
   await click("整批撤销"); await idle();
   assert(await page.evaluate(() => window.interrupt.operationId === window.started && window.interrupt.session === "session"));
+  assert(await page.evaluate(() => window.interrupts.length === 4 && window.interrupts.slice(2).every(
+    s => s.operationId === window.started && s.itemId === undefined)));
   assert.equal((await log("publish_cancel")).at(-1).item_id, undefined);
   assert.equal(await page.getByText("已撤销授权", { exact: true }).count(), 2);
   assert(await button("继续发布与对账").isDisabled());
+
+  // A rejected signal from a completed step cannot interrupt the next step.
+  await page.evaluate(() => { window.started = null; window.lateInterrupt = true; });
+  await click("预演发布"); await idle();
+  await page.getByLabel(/已逐项核对/).check(); await click("确认并发布");
+  await page.waitForFunction(() => window.started);
+  await button("撤销此项").nth(1).click(); await idle();
+  assert.equal((await log("publish_cancel")).at(-1).item_id, "item1");
+  await page.evaluate(() => { window.started = null; window.lateInterrupt = false; });
+  await click("继续发布与对账"); await page.waitForFunction(() => window.started);
+  await page.evaluate(() => window.rejectLate());
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(() => window.interrupts.length), 5);
+
+  // A permanently unavailable interrupt channel stops retrying. The
+  // explicit revocation still gets persisted when advance finally returns.
+  await page.evaluate(() => { window.alwaysReject = true; });
+  await click("整批撤销");
+  await page.getByText(/暂未确认中断/).waitFor({ timeout: 15000 });
+  assert(await page.evaluate(() => window.interrupts.length === 65 && window.interrupts.slice(5).every(
+    s => s.operationId === window.started && s.itemId === undefined)));
+  await page.evaluate(() => { window.alwaysReject = false; window.finishAdvance(); });
+  await idle();
+  assert.equal((await log("publish_cancel")).at(-1).item_id, undefined);
+  assert.equal(await page.getByText("已撤销授权", { exact: true }).count(), 2);
   const calls = (await log("publish_advance")).length;
   await page.evaluate(() => { window.mode = "lost"; });
   await click("预演发布"); await idle();
@@ -200,6 +294,64 @@ try {
   await click("整批撤销"); await idle();
   await click("本地导出"); await click("选择导出目录"); await click("预演导出"); await idle();
   assert.equal((await log("plan_export"))[0].query.seq, await page.evaluate(() => window.seq));
+  await page.evaluate(() => window.motionLibrary());
+  await click("浏览照片"); await click("清空勾选"); await click("刷新"); await idle();
+  await click("发布到 Immich"); await idle();
+  const matrix = field("动态照片兼容性");
+  assert.equal(await matrix.getByText("已验证", { exact: true }).count(), 2);
+  assert.equal(await matrix.getByText("未验证", { exact: true }).count(), 1);
+  await field("目标相册").selectOption("mine");
+  await click("预演发布"); await idle();
+  await page.getByText("当前目标未验证此类型").waitFor();
+  assert.equal(await button("确认并发布").count(), 0);
+  await page.evaluate(() => { window.enableEmbedded(); window.incomplete = true; });
+  await click("刷新本地记录"); await idle();
+  await click("预演发布"); await idle();
+  await page.getByText(/预演成员与类型不符/).waitFor();
+  await page.getByText(/未核实内嵌视频/).waitFor();
+  assert.equal(await button("确认并发布").count(), 0);
+  await page.evaluate(() => { window.incomplete = false; });
+  await click("预演发布"); await idle();
+  await page.getByText(/预演清单 · 3 组 · 5 件/).waitFor();
+  await page.getByText(/附带的 RAW 和侧车文件留在本地/).waitFor();
+  assert.equal(await page.locator("summary").filter({ hasText: ".dng" }).count(), 0);
+  await page.getByText(/已有独立视频/).waitFor();
+  await page.getByText(/live.mov · 实况视频 · MOV/).waitFor();
+  await page.getByText(/huawei.mp4 · 实况视频 · MP4/).waitFor();
+  await page.getByText(/2 个文件将使用更换配对标识的发布副本/).waitFor();
+  await page.getByLabel(/同意更换发布副本的配对标识/).waitFor();
+  const clip = page.locator("details").filter({ hasText: "live.mov" });
+  await clip.locator("summary").click();
+  assert.equal(await page.getByText("synthetic-pair-id").count(), 0);
+  await clip.getByText("发布副本 SHA-256 copy", { exact: true }).waitFor();
+  await clip.getByText("原件 SHA-1 original", { exact: true }).waitFor();
+  await page.locator("summary").filter({ hasText: "embedded.jpg" }).click();
+  await page.getByText("内嵌 MP4 · SHA-256 motion-local").waitFor();
+  await confirm();
+  await page.getByText("已核验 0 / 3 组").waitFor();
+  const pending = page.getByRole("row").filter({ hasText: "核验动态视频" });
+  await pending.getByText("视频 · motion-live").waitFor();
+  await pending.getByText("静图 · 暂无回执").waitFor();
+  assert(await button("继续发布与对账").isDisabled());
+  await page.evaluate(() => window.due());
+  await click("刷新本地记录"); await idle();
+  await click("继续发布与对账"); await idle();
+  await page.getByText("已核验 2 / 3 组").waitFor();
+  assert.equal(await page.getByText("配对与入册已核验").count(), 2);
+  await page.getByText("不能重绑已有视频").waitFor();
+  await page.getByText("静图 · 暂无回执").waitFor();
+  await page.getByText("视频 · motion-conflict").waitFor();
+  await page.getByText("视频 · motion-embedded").waitFor();
+  await page.getByText("静图 · still-live").waitFor();
+  assert(await button("继续发布与对账").isDisabled());
+  await page.evaluate(() => window.dropMotionId());
+  await click("刷新本地记录"); await idle();
+  await page.getByText("已核验 1 / 3 组").waitFor();
+  await page.getByText(/缺少配对回执/).waitFor();
+  await page.evaluate(() => window.dropCandidate());
+  await click("刷新本地记录"); await idle();
+  await page.getByText("已核验 0 / 3 组").waitFor();
+  await page.getByText("发布回执不完整，请核对").waitFor();
   assert.deepEqual(errors, []);
   console.log("Immich publication UI passed with isolated IPC fixtures");
 } finally {

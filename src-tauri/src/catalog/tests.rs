@@ -118,12 +118,27 @@ fn local_handoff_and_workspace_decisions_require_matching_grants() -> Result<()>
     assert_ne!(session, other["session"]);
     assert!(r.call(json!({"action":"commit_export","operation_id":"send","session":other["session"],"plan_id":plan["plan_id"],"digest":plan["digest"]})).is_err());
     assert_eq!(fs::read_dir(export.path())?.count(), 0);
-    let progress = Progress::begin("a", "second");
+    let progress = Progress::begin("a", "second")?;
     assert!(catalog_cancel("a".into(), "first".into(), None).is_err());
     assert!(progress.live());
     catalog_cancel("a".into(), "second".into(), Some("only".into())).map_err(anyhow::Error::msg)?;
     assert!(matches!(progress.0.get(),Some(Revocation::Item(id)) if id=="only"));
     assert!(!progress.live());
+    Ok(())
+}
+
+#[test]
+fn queued_publication_can_be_cancelled_without_displacing_other_work() -> Result<()> {
+    let session = id();
+    let running = Progress::begin(&session, "inventory")?;
+    let request = json!({"action":"publish_advance","session":session,"operation_id":"publish"});
+    let queued = Progress::pending_publish(&request)?.unwrap();
+    assert!(Progress::pending_publish(&request).is_err());
+    catalog_cancel(session.clone(), "publish".into(), None).map_err(anyhow::Error::msg)?;
+    assert!(matches!(queued.0.get(), Some(Revocation::Plan)));
+    assert!(running.live());
+    drop(queued);
+    assert!(catalog_cancel(session, "publish".into(), None).is_err());
     Ok(())
 }
 
