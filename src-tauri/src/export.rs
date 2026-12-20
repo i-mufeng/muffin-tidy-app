@@ -1,20 +1,22 @@
 //! 按逻辑媒体分组导出。目标文件经过校验后才以排他方式落位。
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Local};
-use filetime::FileTime;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
+use tidy_core::{
+    copy::{execute_copy, unchanged_copy},
+    paths::independent,
+    plan::{Member, Naming, Options, Placement, Planner},
+    staging::hash_reader,
+    CopyOutcome, Policy,
+};
 
 use crate::scanner::{self, MediaType};
-
-/// 单个时间戳目录下同前缀文件的最大序号，溢出即报错而非静默丢文件。
-const MAX_SEQ: u32 = 9999;
+pub(crate) use tidy_core::paths::{is_direct_path, path_key};
 
 // ─────────────────────────── 前后端数据契约 ────────────────────────────────
 
@@ -73,59 +75,35 @@ fn directory(path: &Path) -> Result<PathBuf> {
     Ok(real)
 }
 
-// 只用作比较键。Windows 的短路径和长路径可能分别带有普通、扩展长度前缀。
-// I/O 仍然保留原生路径，不把规范化的字符串拿去打开文件。
-pub(crate) fn path_key(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        let mut components = path.components();
-        let prefix = components.next();
-        let mut key = match prefix {
-            Some(Component::Prefix(p)) => match p.kind() {
-                Prefix::VerbatimDisk(disk) => PathBuf::from(format!("{}:\\", char::from(disk))),
-                Prefix::VerbatimUNC(host, share) => Path::new(r"\\").join(host).join(share),
-                _ => return PathBuf::from(path.to_string_lossy().to_lowercase()),
-            },
-            _ => return path.to_owned(),
-        };
-        for part in components {
-            if !matches!(part, Component::RootDir) {
-                key.push(part.as_os_str());
-            }
-        }
-        PathBuf::from(key.to_string_lossy().to_lowercase())
-    }
-    #[cfg(not(windows))]
-    path.to_owned()
-}
-
-pub(crate) fn is_direct_path(path: &Path) -> bool {
-    dunce::canonicalize(path).is_ok_and(|real| path_key(&real) == path_key(path))
-}
-
 pub fn validate_target(target: &Path, source_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let target = directory(target)?;
     let source = directory(source_dir)?;
-    let (t, s) = (path_key(&target), path_key(&source));
     ensure!(
-        !t.starts_with(&s) && !s.starts_with(&t),
+        independent(&target, &source),
         "目标目录和源目录必须彼此独立"
     );
     Ok((target, source))
 }
 
-// 年月子目录可能已被设置为目录联接。逐层复核后才创建下一层。
-fn output_dir(root: &Path, time: &DateTime<Local>, opts: &ExportOptions) -> Result<PathBuf> {
+// 年月子目录可能已被设置为目录联接。计划阶段只读，实写前逐层复查。
+fn output_dir(
+    root: &Path,
+    time: &DateTime<Local>,
+    organize: bool,
+    create: bool,
+) -> Result<PathBuf> {
+    ensure!(is_direct_path(root) && root.is_dir(), "目标目录已变化");
     let mut dir = root.to_owned();
-    if opts.organize_by_date {
+    if organize {
         for component in [time.format("%Y").to_string(), time.format("%m").to_string()] {
             dir.push(component);
             match fs::symlink_metadata(&dir) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if opts.dry_run {
+                    if !create {
                         continue;
                     }
+                    let parent = dir.parent().context("缺少输出目录")?;
+                    ensure!(is_direct_path(parent) && parent.is_dir(), "目标目录已变化");
                     if let Err(e) = fs::create_dir(&dir) {
                         if e.kind() != std::io::ErrorKind::AlreadyExists {
                             return Err(e.into());
@@ -145,232 +123,25 @@ fn output_dir(root: &Path, time: &DateTime<Local>, opts: &ExportOptions) -> Resu
     Ok(dir)
 }
 
-fn digest(reader: &mut impl Read) -> Result<[u8; 32]> {
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(hash.finalize().into())
-}
-
-// 暂存文件只由创建它的进程管理。支持删除挂起标记的 Windows 文件系统
-// 可在进程被强制结束后回收未提交的副本，不用扫描或删除目标里的其他临时文件。
-struct StagedFile {
-    file: NamedTempFile,
-    #[cfg(windows)]
-    delete_pending: bool,
-}
-
-#[cfg(windows)]
-fn set_delete_pending(file: &fs::File, delete: bool) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{
-            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
-        },
-    };
-    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
-    // SAFETY: the file owns the live handle and the buffer spans exactly one FILE_DISPOSITION_INFO.
-    unsafe {
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle()),
-            FileDispositionInfo,
-            (&info as *const FILE_DISPOSITION_INFO).cast(),
-            std::mem::size_of_val(&info) as u32,
-        )?;
-    }
-    Ok(())
-}
-
-impl StagedFile {
-    fn new(dir: &Path) -> std::io::Result<Self> {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".mtidy-").suffix(".partial").rand_bytes(12);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows::Win32::Storage::FileSystem::{
-                DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-            };
-            let file = builder
-                .make_in(dir, |path| {
-                    fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .access_mode((DELETE | FILE_GENERIC_READ | FILE_GENERIC_WRITE).0)
-                        .open(path)
-                })
-                .or_else(|e| {
-                    if e.kind() == std::io::ErrorKind::PermissionDenied {
-                        builder.tempfile_in(dir)
-                    } else {
-                        Err(e)
-                    }
-                })?;
-            let delete_pending = set_delete_pending(file.as_file(), true).is_ok();
-            Ok(Self {
-                file,
-                delete_pending,
-            })
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Self {
-                file: builder.tempfile_in(dir)?,
-            })
-        }
-    }
-
-    fn persist_noclobber(self, dst: &Path) -> std::io::Result<fs::File> {
-        #[cfg(windows)]
-        if self.delete_pending {
-            set_delete_pending(self.file.as_file(), false)?;
-        }
-        self.file.persist_noclobber(dst).map_err(|e| e.error)
-    }
-}
-
-struct Member<'a> {
-    src: &'a Path,
-    hash: [u8; 32],
-    bytes: u64,
-}
-
-impl<'a> Member<'a> {
-    fn read(src: &'a Path, source_root: &Path) -> Result<Self> {
-        ensure!(
-            src.is_absolute()
-                && path_key(src).starts_with(path_key(source_root))
-                && is_direct_path(src)
-                && fs::symlink_metadata(src)?.is_file(),
-            "文件不在源目录内或不可用：{}",
-            src.display()
-        );
-        let mut file = fs::File::open(src)?;
-        let bytes = file.metadata()?.len();
-        ensure!(bytes > 0, "空文件：{}", src.display());
-        let hash = digest(&mut file)?;
-        ensure!(
-            file.stream_position()? == bytes,
-            "读取时源文件已变化：{}",
-            src.display()
-        );
-        Ok(Self { src, hash, bytes })
-    }
-
-    fn name(
-        &self,
-        item: &ExportItem,
-        ts: &DateTime<Local>,
-        seq: u32,
-        organize: bool,
-    ) -> Result<String> {
-        let ext = self
-            .src
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .context("无效扩展名")?;
-        if organize {
-            return Ok(format!(
-                "{}-{}-{:02}.{}",
-                prefix(&item.media_type),
-                ts.format("%Y%m%d%H%M%S"),
-                seq,
-                ext.to_lowercase()
-            ));
-        }
-        let stem = self
-            .src
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .context("无效文件名")?;
-        Ok(if seq == 1 {
-            format!("{stem}.{ext}")
-        } else {
-            format!("{stem}-{seq:02}.{ext}")
-        })
-    }
-
-    fn stage(&self, dir: &Path) -> Result<StagedFile> {
-        let mut input = fs::File::open(self.src)?;
-        let meta = input.metadata()?;
-        let mut staged = StagedFile::new(dir)?;
-        let temp = &mut staged.file;
-        let copied = std::io::copy(&mut input, temp)?;
-        ensure!(copied == self.bytes, "复制长度不符");
-        temp.as_file().sync_all()?;
-        temp.rewind()?;
-        ensure!(
-            digest(temp.as_file_mut())? == self.hash,
-            "副本校验失败或源文件已变化"
-        );
-        filetime::set_file_handle_times(
-            temp.as_file(),
-            Some(FileTime::from_last_access_time(&meta)),
-            Some(FileTime::from_last_modification_time(&meta)),
-        )
-        .context("无法保留文件时间")?;
-        Ok(staged)
-    }
-}
-
-struct Placement {
-    dst: PathBuf,
-    existing: bool,
-}
-
-fn unchanged_copy(path: &Path, hash: &[u8; 32]) -> Result<()> {
+fn read_member<'a>(src: &'a Path, source_root: &Path) -> Result<Member<'a>> {
     ensure!(
-        fs::symlink_metadata(path)?.is_file()
-            && is_direct_path(path)
-            && digest(&mut fs::File::open(path)?)? == *hash,
-        "已有副本已变化：{}",
-        path.display()
+        src.is_absolute()
+            && path_key(src).starts_with(path_key(source_root))
+            && is_direct_path(src)
+            && fs::symlink_metadata(src)?.is_file(),
+        "文件不在源目录内或不可用：{}",
+        src.display()
     );
-    Ok(())
-}
-
-fn require_free(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-        Ok(_) => bail!("导出期间目标被占用：{}", path.display()),
-    }
-}
-
-// 多个文件无法一次性原子提交。把所有耗时读回放在前面，再统一检查空位。
-fn check_group(members: &[Member<'_>], plan: &[Placement], live: bool) -> Result<()> {
-    for (member, placement) in members.iter().zip(plan).filter(|(_, p)| p.existing) {
-        unchanged_copy(&placement.dst, &member.hash)?;
-    }
-    if live {
-        let mut bases = HashSet::new();
-        for p in plan {
-            if !bases.insert(p.dst.with_extension("")) {
-                continue;
-            }
-            for ext in ["jpg", "jpeg", "jpe", "heic", "heif", "mov", "mp4"] {
-                let other = p.dst.with_extension(ext);
-                if !plan
-                    .iter()
-                    .any(|entry| path_key(&entry.dst) == path_key(&other))
-                {
-                    require_free(&other)?;
-                }
-            }
-        }
-    }
-    for p in plan.iter().filter(|p| !p.existing) {
-        require_free(&p.dst)?;
-    }
-    Ok(())
+    let mut file = fs::File::open(src)?;
+    let bytes = file.metadata()?.len();
+    ensure!(bytes > 0, "空文件：{}", src.display());
+    let hash = hash_reader(&mut (&mut file).take(bytes.saturating_add(1)))?;
+    ensure!(
+        file.stream_position()? == bytes,
+        "读取时源文件已变化：{}",
+        src.display()
+    );
+    Ok(Member { src, hash, bytes })
 }
 
 enum Outcome {
@@ -379,100 +150,10 @@ enum Outcome {
     Existing,
 }
 
-// 和扫描器的文件名配对规则一致，同一目录内忽略主名大小写。
-// 保留扩展名集合，避免把两组不同格式的实况拼成一个四文件组。
-fn stem(path: &Path) -> String {
-    path.file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase()
-}
-
-#[derive(Default)]
-struct DirectoryIndex {
-    names: HashMap<String, HashSet<PathBuf>>,
-    sequences: HashMap<String, BTreeSet<u32>>,
-    reserved: HashSet<String>,
-    next_free: HashMap<Vec<String>, u32>,
-}
-
-impl DirectoryIndex {
-    fn read(dir: &Path) -> Result<Self> {
-        let mut index = Self::default();
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(index),
-            Err(err) => return Err(err.into()),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            let name = stem(&path);
-            if let Some((base, seq)) = name.rsplit_once('-') {
-                if let Ok(n @ 1..=MAX_SEQ) = seq.parse::<u32>() {
-                    index.sequences.entry(base.into()).or_default().insert(n);
-                }
-            }
-            index.names.entry(name).or_default().insert(path_key(&path));
-        }
-        Ok(index)
-    }
-
-    fn candidate(
-        &self,
-        paths: Vec<PathBuf>,
-        members: &[Member<'_>],
-        dedup: bool,
-    ) -> Result<Option<Vec<Placement>>> {
-        for dst in &paths {
-            let base = stem(dst);
-            if self.reserved.contains(&base) {
-                return Ok(None);
-            }
-            if let Some(taken) = self.names.get(&base) {
-                // 旁车不属于实况组。只有旁车没有媒体时仍保留该主名，避免误绑定。
-                let mut media = taken
-                    .iter()
-                    .filter(|p| {
-                        p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                            let ext = e.to_ascii_lowercase();
-                            scanner::IMG_EXTS.contains(&ext.as_str())
-                                || scanner::VDO_EXTS.contains(&ext.as_str())
-                        })
-                    })
-                    .peekable();
-                if !dedup
-                    || media.peek().is_none()
-                    || media.any(|p| !paths.iter().any(|d| path_key(d) == *p))
-                {
-                    return Ok(None);
-                }
-            }
-        }
-        let mut group = Vec::with_capacity(paths.len());
-        for (dst, member) in paths.into_iter().zip(members) {
-            let existing = match fs::symlink_metadata(&dst) {
-                Ok(meta)
-                    if dedup
-                        && meta.is_file()
-                        && meta.len() == member.bytes
-                        && digest(&mut fs::File::open(&dst)?)? == member.hash =>
-                {
-                    true
-                }
-                Ok(_) => return Ok(None),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e.into()),
-            };
-            group.push(Placement { dst, existing });
-        }
-        Ok(Some(group))
-    }
-}
-
 #[derive(Default)]
 struct Batch {
     seen: HashMap<Vec<[u8; 32]>, Vec<PathBuf>>,
-    directories: HashMap<PathBuf, DirectoryIndex>,
+    planner: Planner,
     log: Vec<String>,
     summary: ExportSummary,
 }
@@ -486,60 +167,20 @@ impl Batch {
         dir: &Path,
         opts: &ExportOptions,
     ) -> Result<Vec<Placement>> {
-        let index = match self.directories.entry(dir.to_owned()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(DirectoryIndex::read(dir)?)
-            }
+        let naming = if opts.organize_by_date {
+            Naming::Archive(&item.media_type, ts)
+        } else {
+            Naming::Flat
         };
-        let paths = |seq| {
-            members
-                .iter()
-                .map(|m| Ok(dir.join(m.name(item, ts, seq, opts.organize_by_date)?)))
-                .collect::<Result<Vec<_>>>()
-        };
-        if opts.dedup {
-            // 先查完整副本，再补残缺组，最后填空号。目标中的空号不代表后面没有副本。
-            let mut existing = BTreeSet::new();
-            for path in paths(1)? {
-                let name = stem(&path);
-                if index.names.contains_key(&name) {
-                    existing.insert(1);
-                }
-                let base = if opts.organize_by_date {
-                    name.strip_suffix("-01").context("归档序号无效")?
-                } else {
-                    &name
-                };
-                if let Some(numbers) = index.sequences.get(base) {
-                    existing.extend(numbers);
-                }
-            }
-            let mut partial = None;
-            for seq in existing {
-                if let Some(group) = index.candidate(paths(seq)?, members, true)? {
-                    if group.iter().all(|p| p.existing) {
-                        return Ok(group);
-                    }
-                    if partial.is_none() && group.iter().any(|p| p.existing) {
-                        partial = Some(group);
-                    }
-                }
-            }
-            if let Some(group) = partial {
-                return Ok(group);
-            }
-        }
-        // 相同主名序列共享已占用的前缀。失败或部分写入后重置游标。
-        let series: Vec<_> = paths(1)?.iter().map(|path| stem(path)).collect();
-        let start = index.next_free.get(&series).copied().unwrap_or(1);
-        for seq in start..=MAX_SEQ {
-            if let Some(group) = index.candidate(paths(seq)?, members, false)? {
-                index.next_free.insert(series, seq + 1);
-                return Ok(group);
-            }
-        }
-        bail!("未找到可用的导出文件名")
+        self.planner.plan_copy(
+            dir,
+            members,
+            Options {
+                policy: Policy::Workspace023,
+                naming,
+                compare: opts.dedup,
+            },
+        )
     }
 
     fn one(
@@ -563,10 +204,10 @@ impl Batch {
             Ok(())
         };
         verify()?;
-        let mut members = vec![Member::read(src, source)?];
+        let mut members = vec![read_member(src, source)?];
         if let Some(path) = video.filter(|p| *p != src) {
             members.push(
-                Member::read(path, source)
+                read_member(path, source)
                     .with_context(|| format!("配对视频不可读：{}", path.display()))?,
             );
         }
@@ -583,59 +224,49 @@ impl Batch {
             return Ok(Outcome::Duplicate);
         }
         let ts = parse_time(item)?;
-        let dir = output_dir(target, &ts, opts)?;
-        let plan = self.plan(&members, item, &ts, &dir, opts)?;
-        let mut staged = Vec::new();
-        for (m, p) in members.iter().zip(&plan) {
-            if !p.existing && !opts.dry_run {
-                staged.push((
-                    m.src,
-                    &p.dst,
-                    m.stage(&dir)
-                        .with_context(|| format!("暂存失败：{}", m.src.display()))?,
-                ));
+        let dir = output_dir(target, &ts, opts.organize_by_date, false)?;
+        let result = (|| -> Result<Vec<Placement>> {
+            let plan = self.plan(&members, item, &ts, &dir, opts)?;
+            if !opts.dry_run {
+                verify()?;
+                output_dir(target, &ts, opts.organize_by_date, true)?;
             }
-        }
-        verify()?;
-        if !opts.dry_run {
-            ensure!(
-                path_key(&directory(&dir)?) == path_key(&dir),
-                "目标目录已变化"
-            );
-            check_group(&members, &plan, video.is_some())?;
-            verify()?;
-            let mut written = None;
-            for (from, to, temp) in staged {
-                if let Err(error) = temp.persist_noclobber(to) {
-                    if let Some(first) = written {
-                        bail!(
-                            "实况只写入了 {first}，请检查配对后重试。{} 写入失败：{}",
-                            to.display(),
-                            error
-                        );
+            execute_copy(
+                &members,
+                &plan,
+                video.is_some(),
+                opts.dry_run,
+                verify,
+                |index, outcome| {
+                    // A later member can fail after a successful physical copy.
+                    if matches!(outcome, CopyOutcome::Planned | CopyOutcome::Copied) {
+                        self.summary.copied_files += 1;
                     }
-                    return Err(error).with_context(|| format!("写入失败：{}", to.display()));
-                }
-                written = Some(to.display());
-                self.summary.copied_files += 1;
-                self.log
-                    .push(format!("[导出] {} -> {}", from.display(), to.display()));
+                    if outcome == CopyOutcome::Copied {
+                        self.log.push(format!(
+                            "[导出] {} -> {}",
+                            members[index].src.display(),
+                            plan[index].dst.display()
+                        ));
+                    }
+                },
+            )?;
+            self.planner.record(&members, &plan)?;
+            Ok(plan)
+        })();
+        let plan = result.inspect_err(|_| {
+            // Real writes may have partially succeeded. A failed preview must
+            // keep reservations from all earlier, successful preview groups.
+            if !opts.dry_run {
+                self.planner.invalidate(&dir);
             }
-        } else {
-            self.summary.copied_files += plan.iter().filter(|p| !p.existing).count() as u32;
-        }
-        let mut copied = false;
-        let index = self.directories.get_mut(&dir).context("缺少导出目录索引")?;
-        for p in &plan {
-            index.reserved.insert(stem(&p.dst));
-            if p.existing {
-                if !opts.dry_run {
-                    self.log.push(format!("[已有] {}", p.dst.display()));
-                }
-            } else {
-                copied = true;
+        })?;
+        if !opts.dry_run {
+            for p in plan.iter().filter(|p| p.existing) {
+                self.log.push(format!("[已有] {}", p.dst.display()));
             }
         }
+        let copied = plan.iter().any(|p| !p.existing);
         if opts.dedup {
             self.seen
                 .insert(key, plan.into_iter().map(|p| p.dst).collect());
@@ -685,9 +316,6 @@ pub fn run(
             Ok(Outcome::Existing) => batch.summary.skipped_conflict += 1,
             Err(e) => {
                 batch.summary.skipped_error += 1;
-                for index in batch.directories.values_mut() {
-                    index.next_free.clear();
-                }
                 if batch.summary.errors.len() < 100 {
                     batch.summary.errors.push(format!("{name}：{e:#}"));
                 }
@@ -777,14 +405,6 @@ fn write_export_log(
     let (_, path) = log.keep()?;
     Ok(path)
 }
-fn prefix(t: &MediaType) -> &'static str {
-    match t {
-        MediaType::Img => "Img",
-        MediaType::Vdo => "Vdo",
-        MediaType::Lpo => "Lpo",
-    }
-}
-
 fn parse_time(item: &ExportItem) -> Result<DateTime<Local>> {
     if let Some(date) = tidy_core::time::workspace_export_time(&item.capture_time) {
         return Ok(date);
@@ -801,6 +421,9 @@ fn parse_time(item: &ExportItem) -> Result<DateTime<Local>> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    #[cfg(windows)]
+    use tidy_core::staging::StagedFile;
+    use tidy_core::{copy::check_group, staging::stage};
     struct Library {
         _temp: TempDir,
         src: PathBuf,
@@ -856,6 +479,86 @@ mod tests {
         fn output(&self, stem: &str) -> PathBuf {
             self.dst.join("2024/02").join(stem)
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_target_hash_does_not_merge_a_later_pair_into_a_reserved_single() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let mut lib = Library::new();
+        lib.opts.organize_by_date = false;
+        for folder in ["one", "two"] {
+            fs::create_dir(lib.src.join(folder)).unwrap();
+        }
+        let items = [
+            lib.put("one/A", b"same", None),
+            lib.put("blocked", b"busy", None),
+            lib.put("two/A", b"same", Some(b"movie")),
+        ];
+        let occupied = lib.dst.join("blocked.jpg");
+        fs::write(&occupied, b"busy").unwrap();
+        let locked = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&occupied)
+            .unwrap();
+        lib.opts.dry_run = true;
+        let preview = lib.export(&items);
+        assert_eq!((preview.skipped_error, preview.copied_files), (1, 3));
+        assert!(!lib.dst.join("A.jpg").exists());
+        lib.opts.dry_run = false;
+        let write = lib.export(&items);
+        drop(locked);
+        assert_eq!((write.skipped_error, write.copied_files), (1, 3));
+        assert_eq!((write.exported_img, write.exported_lpo), (1, 1));
+        assert_eq!(fs::read(&occupied).unwrap(), b"busy");
+        assert_eq!(fs::read(lib.dst.join("A.jpg")).unwrap(), b"same");
+        assert!(!lib.dst.join("A.mov").exists());
+        assert_eq!(fs::read(lib.dst.join("A-02.jpg")).unwrap(), b"same");
+        assert_eq!(fs::read(lib.dst.join("A-02.mov")).unwrap(), b"movie");
+        let retry = lib.export(&items);
+        assert_eq!(
+            (
+                retry.skipped_error,
+                retry.copied_files,
+                retry.skipped_conflict
+            ),
+            (0, 0, 3)
+        );
+    }
+
+    #[test]
+    fn failed_plan_does_not_create_a_month_or_release_earlier_preview_slots() {
+        let mut lib = Library::new();
+        let first = lib.put("first", b"one", None);
+        let mut invalid = lib.put("invalid", b"two", None);
+        let extensionless = lib.src.join("invalid");
+        fs::rename(&invalid.source_path, &extensionless).unwrap();
+        invalid.source_path = extensionless.to_str().unwrap().into();
+        invalid.revision = scanner::revision(&extensionless, None).unwrap();
+        let real = lib.export(std::slice::from_ref(&invalid));
+        assert_eq!((real.copied_files, real.skipped_error), (0, 1));
+        assert!(!lib.dst.join("2024").exists());
+
+        lib.opts.dry_run = true;
+        let mut batch = Batch::default();
+        batch.one(&first, &lib.opts, &lib.src, &lib.dst).unwrap();
+        assert!(batch.one(&invalid, &lib.opts, &lib.src, &lib.dst).is_err());
+        let next = lib.put("next", b"three", None);
+        let member = read_member(Path::new(&next.source_path), &lib.src).unwrap();
+        let dir = lib.dst.join("2024").join("02");
+        let plan = batch
+            .plan(
+                &[member],
+                &next,
+                &parse_time(&next).unwrap(),
+                &dir,
+                &lib.opts,
+            )
+            .unwrap();
+        assert_eq!(plan[0].dst, dir.join("Img-20240203123456-02.jpg"));
+        assert!(!lib.dst.join("2024").exists());
     }
 
     #[test]
@@ -1112,14 +815,17 @@ mod tests {
             let lib = Library::new();
             let f = lib.put("live", b"primary", Some(b"paired"));
             let members = [
-                Member::read(Path::new(&f.source_path), &lib.src).unwrap(),
-                Member::read(Path::new(f.video_path.as_ref().unwrap()), &lib.src).unwrap(),
+                read_member(Path::new(&f.source_path), &lib.src).unwrap(),
+                read_member(Path::new(f.video_path.as_ref().unwrap()), &lib.src).unwrap(),
             ];
             let mut batch = Batch::default();
             let plan = batch
                 .plan(&members, &f, &parse_time(&f).unwrap(), &lib.dst, &lib.opts)
                 .unwrap();
-            let _staged: Vec<_> = members.iter().map(|m| m.stage(&lib.dst).unwrap()).collect();
+            let _staged: Vec<_> = members
+                .iter()
+                .map(|m| stage(m.src, &lib.dst, m.bytes, &m.hash).unwrap())
+                .collect();
             let other = plan[0].dst.with_extension(ext);
             fs::write(&other, b"concurrent").unwrap();
             assert!(check_group(&members, &plan, true).is_err());
@@ -1165,9 +871,9 @@ mod tests {
         const MARKER: &str = "MUFFIN_TIDY_TEST_STAGE_DIR";
         if let Some(path) = std::env::var_os(MARKER) {
             let mut file = StagedFile::new(Path::new(&path)).unwrap();
-            file.file.write_all(b"temporary media").unwrap();
-            file.file.as_file().sync_all().unwrap();
-            std::process::exit(if file.delete_pending { 73 } else { 74 });
+            file.as_file_mut().write_all(b"temporary media").unwrap();
+            file.as_file_mut().sync_all().unwrap();
+            std::process::exit(if file.is_delete_pending() { 73 } else { 74 });
         }
         let lib = Library::new();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1195,8 +901,8 @@ mod tests {
     fn exclusive_commit_does_not_overwrite_a_racing_writer() {
         let lib = Library::new();
         let file = lib.put("photo", b"original", None);
-        let m = Member::read(Path::new(&file.source_path), &lib.src).unwrap();
-        let staged = m.stage(&lib.dst).unwrap();
+        let m = read_member(Path::new(&file.source_path), &lib.src).unwrap();
+        let staged = stage(m.src, &lib.dst, m.bytes, &m.hash).unwrap();
         let dest = lib.dst.join("photo.jpg");
         fs::write(&dest, b"existing").unwrap();
         assert!(staged.persist_noclobber(&dest).is_err());
