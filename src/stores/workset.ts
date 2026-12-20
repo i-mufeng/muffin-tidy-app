@@ -130,6 +130,29 @@ export function createWorkset() {
     publish([]);
   }
 
+  // Capture physical decisions, not the projected status of a card. One
+  // removed movie can hide an otherwise untouched still in the grid.
+  function snapshotMembers() {
+    const rows: Array<{
+      path: string; revision: string; group: string; status: FileStatus; pending: boolean;
+    }> = [];
+    for (const file of files.value) {
+      for (const clip of hasCompanion(file) ? [false, true] : [false]) {
+        const path = clip ? file.videoPath! : file.sourcePath;
+        rows.push({
+          path, group: file.sourcePath, revision: file.revision ? version(file, clip) : "",
+          status: edits.get(path)?.status ?? "normal", pending: false,
+        });
+      }
+    }
+    for (const edit of edits.values()) {
+      if (!edit.file && edit.status !== "normal") {
+        rows.push({ path: edit.path, revision: edit.version, group: edit.path, status: edit.status, pending: true });
+      }
+    }
+    return rows;
+  }
+
   function update(file: ProjectFile) {
     const previous = file.status;
     const partial = file.partiallyMarked;
@@ -190,5 +213,5 @@ export function createWorkset() {
   }
 
   return { files, exportableFiles, markedFiles, removedFiles, stats, pendingEdits, partialMarks,
-    clear, publish, change, undo };
+    clear, publish, change, undo, snapshotMembers };
 }

@@ -88,6 +88,7 @@ export const useProjectStore = defineStore("project", () => {
   const toast = ref<string | null>(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let scanRequestId = 0;
+  let committedGeneration: number | null = null;
   let interruptScan: (() => void) | undefined;
 
   const visibleFiles = computed(() => viewFilter.value === "removed" ? removedFiles.value :
@@ -183,6 +184,7 @@ export const useProjectStore = defineStore("project", () => {
         if (requestId !== scanRequestId) return null;
       }
       scanWarnings.value = warnings;
+      committedGeneration = generation ?? null;
       return mapped;
     } finally {
       if (requestId === scanRequestId) {
@@ -401,6 +403,7 @@ export const useProjectStore = defineStore("project", () => {
   }
 
   function reset() {
+    committedGeneration = null;
     const shouldCancelScan = sourceDir.value !== null;
     ++scanRequestId;
     interruptScan?.();
@@ -426,8 +429,18 @@ export const useProjectStore = defineStore("project", () => {
     isRefreshing.value = false;
   }
 
+  function snapshotWorkset() {
+    if (phase.value !== "ready" || isScanning.value || !sourceDir.value) {
+      throw new Error("请在目录扫描完成后再迁入图库");
+    }
+    return {
+      path: sourceDir.value, device: sourceDir.value === importTempDir.value,
+      generation: committedGeneration, members: workset.snapshotMembers(),
+    };
+  }
+
   return {
-    sourceDir, files, focusedIndex, isScanning, isRefreshing, scanProgress, scanError, phase, preload, viewerOpen, exportOpen, importOpen, importTempDir,
+    snapshotWorkset, sourceDir, files, focusedIndex, isScanning, isRefreshing, scanProgress, scanError, phase, preload, viewerOpen, exportOpen, importOpen, importTempDir,
     viewFilter, toast, visibleFiles, exportableFiles, stats, focusedFile,
     scanWarnings, pendingEdits, partialMarks, markedFiles, isCommitting, canExport, helpOpen, modalOpen, transferring,
     openDirectory, refreshDirectory, cancelRefresh, setFilter, skipPreload, toggleMark, removeFile, restoreFile, undoLast, moveFocus, setFocus,

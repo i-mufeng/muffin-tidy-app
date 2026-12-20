@@ -558,6 +558,7 @@ fn g06_locked_member_beyond_warning_limit_does_not_split_or_replace_a_selection(
         let original = scan(&source);
         let selected = [item(&original.files[0])];
         let mut registry = crate::ScanRegistry {
+            committed: None,
             current: MediaAccess::from_scan(source.clone(), &original.files),
             pending: None,
         };

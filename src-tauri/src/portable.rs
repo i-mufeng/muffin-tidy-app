@@ -292,6 +292,23 @@ impl ImportSession {
     }
 }
 
+#[cfg(test)]
+pub(super) fn with_device_fixture(
+    mut test: impl FnMut(&std::path::Path, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let session = ImportSession::create()?;
+    let path = dunce::canonicalize(&session.path)?;
+    let file = path.join("Example.jpg");
+    std::fs::write(&file, b"copy")?;
+    test(&path, false)?;
+    session.clone().finish_copy(Ok(false), 1, || false)?;
+    let result = test(&path, true);
+    assert_eq!(std::fs::read(file)?, b"copy");
+    COMPLETED.lock().unwrap().remove(&path);
+    session.discard()?;
+    result
+}
+
 #[cfg(any(windows, test))]
 fn dir_stat(dir: &std::path::Path, cancelled: impl Fn() -> bool) -> anyhow::Result<(usize, u64)> {
     // 进度采样时，正在写入的合法媒体也可能仍是空文件。

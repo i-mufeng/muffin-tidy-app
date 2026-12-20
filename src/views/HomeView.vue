@@ -11,6 +11,13 @@
 
       <button class="btn-phone" :disabled="loading" @click="store.openImport()">📱 从手机导入</button>
 
+      <button class="btn-phone library" :disabled="loading" @click="library.enter()">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <rect x="2" y="5" width="15" height="13" rx="2" /><path d="M5 2h11q3 0 3 3v9M3 15l4-4 3 3 3-3 4 4"/><circle cx="12" cy="9" r="1"/>
+        </svg>
+        本地图库 <small>保存进度与原片</small>
+      </button>
+
       <div v-if="error || store.scanError" class="error" role="alert">{{ error || store.scanError }}</div>
 
       <div class="hints">
@@ -27,8 +34,10 @@
 import { ref } from "vue";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useProjectStore } from "../stores/project";
+import { useCatalogStore } from "../stores/catalog";
 
 const store = useProjectStore();
+const library = useCatalogStore();
 const loading = ref(false);
 const error = ref<string | null>(null);
 
@@ -51,7 +60,7 @@ async function pickDir() {
 <style scoped>
 .home {
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   height: 100%;
   overflow-y: auto;
@@ -63,7 +72,7 @@ async function pickDir() {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   padding: 48px;
   background: var(--bg-panel);
   border: 1px solid var(--border);
@@ -101,6 +110,10 @@ async function pickDir() {
   margin-top: 8px;
 }
 .btn-open:hover { filter: brightness(1.1); }
+.library { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.library svg { color: var(--accent); }
+.library small { color: var(--text-secondary); }
+.library:hover { border-color: var(--accent); }
 .btn-open:disabled { opacity: 0.5; cursor: default; }
 
 .error {

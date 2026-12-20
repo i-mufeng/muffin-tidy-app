@@ -2,7 +2,14 @@
   <div class="titlebar" data-tauri-drag-region>
     <!-- 左：上下文（首页=品牌 / 工作区=返回+目录） -->
     <div class="tb-left" data-tauri-drag-region>
-      <template v-if="store.phase === 'ready'">
+      <template v-if="library.active">
+        <button class="tb-back" :disabled="library.busy" @click="library.leave()">
+          ‹ {{ library.workset ? "返回工作集" : "返回首页" }}
+        </button>
+        <span class="tb-brand">本地图库</span>
+        <span v-if="library.session" class="tb-dir" :title="library.session.root">{{ library.session.root }}</span>
+      </template>
+      <template v-else-if="store.phase === 'ready'">
         <button class="tb-back" @click="back" title="返回首页">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <path d="M10 3 L5 8 L10 13" fill="none" stroke="currentColor"
@@ -18,6 +25,9 @@
           <svg v-if="store.isRefreshing" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
           <svg v-else viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M13 5.5A5.5 5.5 0 1 0 13.5 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M10.5 5.5H13V3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
+        <button v-if="!library.active && store.phase === 'ready'" class="tb-back migrate"
+          :disabled="store.isScanning || store.modalOpen" @click="library.enter(store.snapshotWorkset())"
+          title="将全部原件迁入图库，另行核对临时筛选记录">迁入图库</button>
       </template>
       <span v-else class="tb-brand" data-tauri-drag-region>
         <span class="brand-logo">🧁</span> Muffin Tidy
@@ -68,7 +78,17 @@
               <h2 id="help-title">使用帮助</h2>
               <button class="help-close" @click="helpOpen = false" aria-label="关闭" title="关闭">×</button>
             </header>
-            <div class="help-list">
+            <div v-if="library.active" class="help-list">
+              <div><kbd>双击 / Enter</kbd><span>查看大图</span></div>
+              <div><kbd>方向键</kbd><span>移动焦点</span></div>
+              <div><kbd>U / K / D</kbd><span>待筛选、保留、剔除</span></div>
+              <div><kbd>Space</kbd><span>切换精选，不会上传</span></div>
+              <div><kbd>F / 1–5</kbd><span>收藏或评分</span></div>
+              <div><kbd>Ctrl / ⌘ + Z</kbd><span>撤销最近一批已保存的决定</span></div>
+              <div><kbd>E</kbd><span>预演并导出本地副本</span></div>
+              <div><kbd>多选</kbd><span>勾选后操作所有勾选项，包括其他页面。</span></div>
+            </div>
+            <div v-else class="help-list">
               <div><kbd>双击</kbd><span>打开大图预览</span></div>
               <div><kbd>Space</kbd><span>标记或取消标记</span></div>
               <div><kbd>D</kbd><span>从工程移除，不删除原文件</span></div>
@@ -91,8 +111,10 @@ import { ask, open } from "@tauri-apps/plugin-dialog";
 import { useModalFocus, deactivateModal } from "../composables/useModalFocus";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useProjectStore } from "../stores/project";
+import { useCatalogStore } from "../stores/catalog";
 
 const store = useProjectStore();
+const library = useCatalogStore();
 const win = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
 const isMax = ref(false);
 const { helpOpen } = storeToRefs(store);
@@ -185,7 +207,16 @@ onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   if (!win) return;
   listeners.push(await win.onCloseRequested(async (event) => {
+    if (library.active) {
+      if (library.busy) {
+        event.preventDefault();
+        library.notice = "请先等待当前操作完成或重试尚未保存的决定。";
+        return;
+      }
+      await library.saveView();
+    }
     if (!await canDiscard() || store.transferring) event.preventDefault();
+    if (library.active && library.busy) event.preventDefault();
   }));
   await refreshMax();
   listeners.push(await win.onResized(refreshMax));
@@ -247,6 +278,8 @@ onUnmounted(() => {
   border-color: #555;
   background: var(--bg-card);
 }
+.tb-back.migrate { color: var(--accent); }
+.tb-back:disabled { cursor: default; opacity: .55; }
 
 .tb-dir {
   min-width: 0;

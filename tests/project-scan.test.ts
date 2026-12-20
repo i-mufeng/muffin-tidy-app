@@ -315,6 +315,27 @@ describe("edits across split and reassembled Live Photos", () => {
     if (store.phase === "preloading") store.skipPreload();
   }
 
+  test("migration freezes individual physical edits and unavailable partners", async () => {
+    const store = useProjectStore();
+    expect(() => store.snapshotWorkset()).toThrow("扫描完成");
+    await present(store, [photo, clip, other]);
+    store.toggleMark(0);
+    store.removeFile(1);
+    await present(store, [pair, other]);
+    const snapshot = store.snapshotWorkset();
+    expect(snapshot.members.slice(0, 2)).toEqual([
+      { path: photo.source_path, group: photo.source_path, revision: photo.revision, status: "marked", pending: false },
+      { path: clip.source_path, group: photo.source_path, revision: clip.revision, status: "removed", pending: false },
+    ]);
+    await present(store, [photo, other], ["missing"]);
+    expect(store.snapshotWorkset().members.at(-1)).toMatchObject({
+      path: clip.source_path, revision: clip.revision, status: "removed", pending: true,
+    });
+    store.undoLast();
+    expect(snapshot.members[1].status).toBe("removed");
+    expect(snapshot.members[2].status).toBe("normal");
+  });
+
   for (const remaining of [photo, clip]) {
     test("locked partner cannot re-export removed member " + remaining.source_path, async () => {
       const store = useProjectStore();

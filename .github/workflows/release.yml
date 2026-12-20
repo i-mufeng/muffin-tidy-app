@@ -81,6 +81,10 @@ jobs:
           if ($core.Count -ne 1 -or $core[0].source -cne $fixtures[0].source) {
             throw "Expected exactly one tidy-core at the fixture revision"
           }
+          $catalog = @($meta.packages | Where-Object name -eq 'tidy-catalog')
+          if ($catalog.Count -ne 1 -or $catalog[0].source -cne $fixtures[0].source) {
+            throw "Expected exactly one tidy-catalog at the fixture revision"
+          }
           $fixtureRoot = Split-Path -Parent $fixtures[0].manifest_path
           $tree = git -C $fixtureRoot rev-parse HEAD:tests/fixtures/library-v1
           if ($LASTEXITCODE -or $tree -ne (Get-Content .github/library-v1.tree -Raw).Trim()) { throw "Unexpected library-v1 contents" }

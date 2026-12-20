@@ -1,3 +1,4 @@
+mod catalog;
 mod export;
 #[cfg(test)]
 mod library_contract;
@@ -22,6 +23,7 @@ struct ScannedAsset {
 
 #[derive(Default)]
 struct MediaAccess {
+    root_stamp: Option<String>,
     assets: HashMap<PathBuf, ScannedAsset>,
     root: PathBuf,
     members: HashMap<PathBuf, (bool, PathBuf)>, // 视频协议类型及对应的主文件
@@ -54,6 +56,7 @@ impl MediaAccess {
             }
         }
         Self {
+            root_stamp: tidy_catalog::directory_identity(&root).ok().map(|v| v.1),
             root,
             members,
             assets,
@@ -154,6 +157,7 @@ impl MediaSnapshot {
 #[derive(Default)]
 struct ScanRegistry {
     current: MediaAccess,
+    committed: Option<u64>,
     pending: Option<(u64, MediaAccess)>,
 }
 
@@ -164,6 +168,7 @@ impl ScanRegistry {
         }
         if let Some((_, access)) = self.pending.take() {
             self.current = access;
+            self.committed = Some(generation);
         }
         Ok(())
     }
@@ -225,6 +230,7 @@ async fn scan_directory(
         if !app.fs_scope().is_allowed(&root) && !portable::is_completed_session(&root) {
             return Err("请通过目录选择器打开源目录".into());
         }
+        let initial_stamp = tidy_catalog::directory_identity(&root).ok();
         let scanner::ScanOutput {
             files,
             mut warnings,
@@ -244,6 +250,9 @@ async fn scan_directory(
             .check_refresh(&root, &unreadable)?;
         // Bound each JSON payload; never serialize the entire library into one UI message.
         let media = MediaAccess::from_scan(root, &files);
+        if initial_stamp.map(|p| p.1) != media.root_stamp {
+            return Err("来源目录已变化，请重新扫描".into());
+        }
         let total = files.len();
         let mut files = files.into_iter();
         loop {
@@ -294,6 +303,7 @@ fn cancel_scan(reset: Option<bool>) {
     registry.pending = None;
     if reset == Some(true) {
         registry.current = MediaAccess::default();
+        registry.committed = None;
     }
 }
 
@@ -529,6 +539,8 @@ pub fn run() {
             stream::serve(req, false, res)
         })
         .invoke_handler(tauri::generate_handler![
+            catalog::catalog_call,
+            catalog::catalog_cancel,
             scan_directory,
             commit_scan,
             cancel_scan,
@@ -559,6 +571,7 @@ mod access_tests {
         };
         let mut registry = ScanRegistry {
             current: make_access("first"),
+            committed: Some(1),
             pending: Some((2, make_access("second"))),
         };
         assert!(registry.commit(1).is_err());
