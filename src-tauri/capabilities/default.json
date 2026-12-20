@@ -13,13 +13,8 @@
     "core:window:allow-internal-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-is-maximized",
-    "opener:default",
-    "dialog:default",
-    "dialog:allow-open",
-    "fs:default",
-    "fs:allow-read-file",
-    "fs:allow-read-dir",
-    "fs:scope-home-recursive",
-    "fs:scope-download-recursive"
+    "core:window:allow-destroy",
+    "dialog:allow-message",
+    "dialog:allow-open"
   ]
 }

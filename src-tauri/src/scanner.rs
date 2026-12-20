@@ -1,21 +1,30 @@
-use std::path::Path;
-use anyhow::{bail, Result};
-use chrono::{DateTime, Local};
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Datelike, Local};
+use nom_exif::{ExifTag, MediaKind, MediaParser, MediaSource, TrackInfo, TrackInfoTag};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use walkdir::WalkDir;
-use nom_exif::{MediaParser, MediaSource, ExifTag, ExifIter, TrackInfo, TrackInfoTag};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
-pub enum MediaType { Img, Vdo, Lpo }
+pub enum MediaType {
+    Img,
+    Vdo,
+    Lpo,
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
-pub enum LiveType { Apple, Android, Huawei }
+pub enum LiveType {
+    Apple,
+    Android,
+    Huawei,
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ScannedFile {
     pub id: String,
+    pub revision: String,
     pub source_path: String,
     pub media_type: MediaType,
     pub capture_time: String,
@@ -27,14 +36,13 @@ pub struct ScannedFile {
     pub exif_info: std::collections::HashMap<String, String>,
 }
 
-const IMG_EXTS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "png", "gif", "bmp", "tif", "tiff",
-    "heic", "heif", "webp", "cr2", "cr3", "nef", "nrw", "arw",
-    "srf", "sr2", "dng", "orf", "rw2", "raf",
+pub(crate) const IMG_EXTS: &[&str] = &[
+    "jpg", "jpeg", "jpe", "png", "gif", "bmp", "tif", "tiff", "heic", "heif", "webp", "cr2", "cr3",
+    "nef", "nrw", "arw", "srf", "sr2", "dng", "orf", "rw2", "raf", "pef", "ptx", "rwl", "srw",
 ];
-const VDO_EXTS: &[&str] = &[
-    "mp4", "m4v", "mov", "avi", "mkv", "3gp", "3g2",
-    "mpeg", "mpg", "webm", "wmv", "mts", "m2ts",
+pub(crate) const VDO_EXTS: &[&str] = &[
+    "mp4", "m4v", "mov", "avi", "mkv", "3gp", "3g2", "mpeg", "mpg", "mpe", "webm", "wmv", "flv",
+    "mts", "m2ts",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,31 +52,205 @@ pub struct ScanProgress {
     pub total: usize,
 }
 
-pub fn scan(
+#[derive(Debug)]
+pub struct ScanOutput {
+    pub files: Vec<ScannedFile>,
+    pub warnings: Vec<String>,
+    // Native-only. Avoid making a formerly paired item exportable as a single when a read fails.
+    pub unreadable: std::collections::HashSet<std::path::PathBuf>,
+}
+
+#[derive(Default)]
+struct Warnings {
+    lines: Vec<String>,
+    skipped: usize,
+}
+
+impl Warnings {
+    fn record(&mut self, issue: impl std::fmt::Display) {
+        if self.lines.len() < 8 {
+            self.lines.push(issue.to_string());
+        } else {
+            self.skipped += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.skipped > 0 {
+            self.lines.push(format!("另有 {} 条扫描警告", self.skipped));
+        }
+        self.lines
+    }
+}
+
+/// 使用同一句柄获取文件标识、修改时间及属性更改时间，识别保留 mtime 的替换。
+#[cfg(windows)]
+fn stat_identity(path: &Path) -> Result<(std::fs::Metadata, String)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES,
+        },
+    };
+    let file = std::fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    let handle = HANDLE(file.as_raw_handle());
+    unsafe {
+        GetFileInformationByHandle(handle, &mut info)?;
+        // 部分外置磁盘没有独立的 ChangeTime，保留文件标识与创建时间。
+        if GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of_val(&basic) as u32,
+        )
+        .is_err()
+        {
+            basic.ChangeTime = 0;
+        }
+    }
+    Ok((
+        meta,
+        format!(
+            "{}:{}:{}:{}",
+            info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, basic.ChangeTime
+        ),
+    ))
+}
+
+#[cfg(not(windows))]
+fn stat_identity(path: &Path) -> Result<(std::fs::Metadata, String)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    let id = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
+    let id = String::new();
+    Ok((meta, id))
+}
+
+fn file_revision(path: &Path) -> Result<(String, u64)> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    fn nanos(time: SystemTime) -> i128 {
+        match time.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_nanos() as i128,
+            Err(e) => -(e.duration().as_nanos() as i128),
+        }
+    }
+    let (meta, identity) = stat_identity(path)?;
+    anyhow::ensure!(meta.is_file(), "仅支持普通文件");
+    let modified = nanos(meta.modified()?);
+    let created = meta.created().map(nanos).unwrap_or_default();
+    let path = path.to_str().context("路径无法表示为 UTF-8")?;
+    Ok((
+        format!(
+            "{}:{modified}:{}",
+            meta.len(),
+            hash_str(&format!("{created}:{identity}:{path}"))
+        ),
+        meta.len(),
+    ))
+}
+
+pub fn revision(path: &Path, video: Option<&Path>) -> Result<String> {
+    let (primary, _) = file_revision(path)?;
+    if let Some(clip) = video.filter(|v| *v != path) {
+        return Ok(format!("{}+{}", primary, file_revision(clip)?.0));
+    }
+    Ok(primary)
+}
+
+#[cfg(test)]
+fn scan(
+    dir: &Path,
+    should_cancel: impl Fn() -> bool,
+    on_progress: impl FnMut(ScanProgress),
+) -> Result<Vec<ScannedFile>> {
+    Ok(scan_with_warnings(dir, should_cancel, on_progress)?.files)
+}
+
+fn is_hidden(entry: &walkdir::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        if entry
+            .metadata()
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0)
+        {
+            return true;
+        }
+    }
+    entry.file_name().to_string_lossy().starts_with('.')
+}
+
+pub fn scan_with_warnings(
     dir: &Path,
     should_cancel: impl Fn() -> bool,
     mut on_progress: impl FnMut(ScanProgress),
-) -> Result<Vec<ScannedFile>> {
+) -> Result<ScanOutput> {
+    let mut warnings = Warnings::default();
+    let mut unreadable = std::collections::HashSet::new();
     let dir = dunce::canonicalize(dir)?;
-    if !dir.is_dir() { bail!("扫描路径不是文件夹"); }
+    if !dir.is_dir() {
+        bail!("扫描路径不是文件夹");
+    }
     let mut files: Vec<ScannedFile> = Vec::new();
     let mut paths = Vec::new();
     let mut identifiers = Vec::new();
     let mut last_progress = std::time::Instant::now();
-    on_progress(ScanProgress { stage: "discovering", current: 0, total: 0 });
+    on_progress(ScanProgress {
+        stage: "discovering",
+        current: 0,
+        total: 0,
+    });
 
-    for entry in WalkDir::new(&dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+    let entries = WalkDir::new(&dir)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_hidden(e));
+    for entry in entries {
         if should_cancel() {
             bail!("scan cancelled");
         }
+        let entry = match entry {
+            Ok(e) => e,
+            Err(error) => {
+                if let Some(path) = error.path() {
+                    unreadable.insert(path.to_owned());
+                }
+                warnings.record(error);
+                continue;
+            }
+        };
+        if entry.path_is_symlink() {
+            warnings.record(format_args!("跳过链接 {}", entry.path().display()));
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() { continue; }
 
-        if entry.path().components().any(|c| {
-            c.as_os_str().to_str().map(|s| s.starts_with('.')).unwrap_or(false)
-        }) { continue; }
-
-        let ext = path.extension()
+        let ext = path
+            .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_lowercase())
             .unwrap_or_default();
@@ -83,51 +265,72 @@ pub fn scan(
 
         paths.push((path.to_path_buf(), ext, media_type));
         if last_progress.elapsed() >= std::time::Duration::from_millis(100) {
-            on_progress(ScanProgress { stage: "discovering", current: paths.len(), total: 0 });
+            on_progress(ScanProgress {
+                stage: "discovering",
+                current: paths.len(),
+                total: 0,
+            });
             last_progress = std::time::Instant::now();
         }
     }
-    if should_cancel() { bail!("scan cancelled"); }
+    if should_cancel() {
+        bail!("scan cancelled");
+    }
     let total = paths.len();
-    on_progress(ScanProgress { stage: "discovering", current: total, total: 0 });
-    on_progress(ScanProgress { stage: "metadata", current: 0, total });
+    on_progress(ScanProgress {
+        stage: "discovering",
+        current: total,
+        total: 0,
+    });
+    on_progress(ScanProgress {
+        stage: "metadata",
+        current: 0,
+        total,
+    });
     last_progress = std::time::Instant::now();
     for (index, (path, ext, media_type)) in paths.into_iter().enumerate() {
-        if should_cancel() { bail!("scan cancelled"); }
+        if should_cancel() {
+            bail!("scan cancelled");
+        }
         let path = path.as_path();
-        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let metadata = extract_image_metadata(path);
-        let capture_time = metadata.capture_time;
+        let (revision, file_size) = match file_revision(path) {
+            Ok(value) => value,
+            Err(e) => {
+                unreadable.insert(path.to_owned());
+                warnings.record(format_args!("无法读取 {}，{e}", path.display()));
+                continue;
+            }
+        };
         let path_str = path.to_string_lossy().to_string();
         let id = hash_str(&path_str);
-
-        let duration = if matches!(media_type, MediaType::Vdo) {
-            extract_video_duration(path)
-        } else {
-            None
+        let (metadata, duration, is_motion) = match read_metadata(path, &ext, &media_type) {
+            Ok(data) => data,
+            Err(e) => {
+                unreadable.insert(path.to_owned());
+                warnings.record(format_args!("无法读取 {}，{e}", path.display()));
+                continue;
+            }
         };
-
-        let (is_motion, xmp_id) = if matches!(media_type, MediaType::Img)
-            && matches!(ext.as_str(), "jpg" | "jpeg")
-        {
-            crate::livephoto::read_xmp_data(path)
-        } else {
-            (false, None)
-        };
+        let capture_time = metadata.capture_time;
 
         let (live_type, media_type_final, video_path) = if is_motion {
             // Android Motion Photo：视频内嵌在 JPG 内，video_path 指向自身
             // （前端用 mtidy-mphoto 协议从同一文件提取视频段）
-            (Some(LiveType::Android), MediaType::Lpo, Some(path_str.clone()))
+            (
+                Some(LiveType::Android),
+                MediaType::Lpo,
+                Some(path_str.clone()),
+            )
         } else {
             (None, media_type, None)
         };
 
         let exif_info = metadata.exif_info;
-        identifiers.push(metadata.content_identifier.or(xmp_id));
+        identifiers.push(metadata.content_identifier);
 
         files.push(ScannedFile {
             id,
+            revision,
             source_path: path_str,
             media_type: media_type_final,
             capture_time,
@@ -138,13 +341,27 @@ pub fn scan(
             exif_info,
         });
         if index + 1 == total || last_progress.elapsed() >= std::time::Duration::from_millis(100) {
-            on_progress(ScanProgress { stage: "metadata", current: index + 1, total });
+            on_progress(ScanProgress {
+                stage: "metadata",
+                current: index + 1,
+                total,
+            });
             last_progress = std::time::Instant::now();
         }
     }
-    if total == 0 { on_progress(ScanProgress { stage: "metadata", current: 0, total }); }
+    if files.len() < total || total == 0 {
+        on_progress(ScanProgress {
+            stage: "metadata",
+            current: total,
+            total,
+        });
+    }
     pair_live_photos(&mut files, identifiers, &should_cancel, &mut on_progress)?;
-    Ok(files)
+    Ok(ScanOutput {
+        files,
+        warnings: warnings.finish(),
+        unreadable,
+    })
 }
 
 fn pair_live_photos(
@@ -157,112 +374,276 @@ fn pair_live_photos(
 
     let total = files.len();
     let mut last_progress = std::time::Instant::now();
-    on_progress(ScanProgress { stage: "pairing", current: 0, total });
-    if should_cancel() { bail!("scan cancelled"); }
+    on_progress(ScanProgress {
+        stage: "pairing",
+        current: 0,
+        total,
+    });
+    if should_cancel() {
+        bail!("scan cancelled");
+    }
 
-    // 配对后并入图片主条目、需从列表删除的独立视频条目
-    let mut to_remove: HashSet<usize> = HashSet::new();
-    let mut paired: HashSet<usize> = HashSet::new();
-
-    // 策略 1：ContentIdentifier（iOS Live Photo，EXIF tag 0x9999 / XMP apple-fi）
+    // 标识冲突、一个标识有多个候选或同目录重名有歧义时保留独立条目。
+    let mut removed = HashSet::new();
     let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, identifier) in identifiers.into_iter().enumerate() {
-        if should_cancel() { bail!("scan cancelled"); }
+    let mut by_stem: HashMap<(std::path::PathBuf, String), Vec<usize>> = HashMap::new();
+    for (i, (file, identifier)) in files.iter().zip(&identifiers).enumerate() {
+        if should_cancel() {
+            bail!("scan cancelled");
+        }
         if let Some(id) = identifier {
-            by_id.entry(id).or_default().push(i);
+            if !id.trim().is_empty() {
+                by_id
+                    .entry(id.trim().to_ascii_lowercase())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        let path = Path::new(&file.source_path);
+        if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
+            by_stem
+                .entry((parent.to_owned(), stem.to_string_lossy().to_lowercase()))
+                .or_default()
+                .push(i);
         }
         if last_progress.elapsed() >= std::time::Duration::from_millis(100) {
-            on_progress(ScanProgress { stage: "pairing", current: i + 1, total });
+            on_progress(ScanProgress {
+                stage: "pairing",
+                current: i + 1,
+                total,
+            });
             last_progress = std::time::Instant::now();
         }
     }
-    for indices in by_id.values() {
-        if should_cancel() { bail!("scan cancelled"); }
-        if indices.len() < 2 { continue; }
-        let img_i = indices.iter().find(|&&i| matches!(files[i].media_type, MediaType::Img));
-        let vdo_i = indices.iter().find(|&&i| matches!(files[i].media_type, MediaType::Vdo));
-        if let (Some(&ii), Some(&vi)) = (img_i, vdo_i) {
-            files[ii].media_type = MediaType::Lpo;
-            files[ii].live_type = Some(LiveType::Apple);
-            files[ii].video_path = Some(files[vi].source_path.clone());
-            paired.insert(ii);
-            paired.insert(vi);
-            to_remove.insert(vi); // 视频并入图片，不再单独成条目
-        }
-    }
 
-    // 策略 2：同目录同名回退（图片 + 同名 .mov/.mp4）
-    let mut by_stem: HashMap<(String, String), Vec<usize>> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        if should_cancel() { bail!("scan cancelled"); }
-        if paired.contains(&i) { continue; }
-        let p = Path::new(&f.source_path);
-        if let (Some(parent), Some(stem)) = (
-            p.parent().map(|p| p.to_string_lossy().to_lowercase()),
-            p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_lowercase()),
-        ) {
-            by_stem.entry((parent, stem)).or_default().push(i);
+    let candidates = by_id
+        .values()
+        .map(|v| (v, true))
+        .chain(by_stem.values().map(|v| (v, false)));
+    for (indices, exact) in candidates {
+        if should_cancel() {
+            bail!("scan cancelled");
         }
-    }
-    for indices in by_stem.values() {
-        if should_cancel() { bail!("scan cancelled"); }
-        if indices.len() < 2 { continue; }
-        let img_i = indices.iter().find(|&&i| matches!(files[i].media_type, MediaType::Img));
-        let vdo_i = indices.iter().find(|&&i| {
-            let ext = Path::new(&files[i].source_path)
-                .extension().and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase()).unwrap_or_default();
-            matches!(ext.as_str(), "mov" | "mp4")
+        let &[a, b] = indices.as_slice() else {
+            continue;
+        };
+        let (ii, vi) = match (&files[a].media_type, &files[b].media_type) {
+            (MediaType::Img, MediaType::Vdo) => (a, b),
+            (MediaType::Vdo, MediaType::Img) => (b, a),
+            _ => continue,
+        };
+        if removed.contains(&vi) {
+            continue;
+        }
+        let ext = |f: &ScannedFile| {
+            Path::new(&f.source_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        };
+        let video_ext = ext(&files[vi]);
+        if !matches!(video_ext.as_str(), "mov" | "mp4")
+            || !files[vi].duration.is_some_and(|d| d.is_finite() && d > 0.0)
+        {
+            continue;
+        }
+        if !exact {
+            if identifiers[ii].is_some() && identifiers[vi].is_some() {
+                continue;
+            }
+            {
+                let ambiguous = [ii, vi]
+                    .into_iter()
+                    .filter_map(|i| identifiers[i].as_ref())
+                    .any(|s| {
+                        by_id
+                            .get(&s.trim().to_ascii_lowercase())
+                            .is_some_and(|v| v.len() > 1)
+                    });
+                if ambiguous {
+                    continue;
+                }
+            }
+            if !matches!(
+                ext(&files[ii]).as_str(),
+                "heic" | "heif" | "jpeg" | "jpg" | "jpe"
+            ) || files[vi].duration.is_some_and(|d| d > 5.0)
+            {
+                continue;
+            }
+            let name = Path::new(&files[ii].source_path)
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            let make = files[ii]
+                .exif_info
+                .get("品牌")
+                .map(|m| m.to_ascii_lowercase())
+                .unwrap_or_default();
+            if video_ext == "mp4"
+                && !(make.contains("huawei") || make.contains("honor") || name.starts_with("lpo-"))
+            {
+                continue;
+            }
+        }
+        let (primary, motion) = if ii < vi {
+            let (before, after) = files.split_at_mut(vi);
+            (&mut before[ii], &after[0])
+        } else {
+            let (before, after) = files.split_at_mut(ii);
+            (&mut after[0], &before[vi])
+        };
+        primary.media_type = MediaType::Lpo;
+        primary.live_type = Some(if exact || video_ext == "mov" {
+            LiveType::Apple
+        } else {
+            LiveType::Huawei
         });
-        if let (Some(&ii), Some(&vi)) = (img_i, vdo_i) {
-            // .mov 同名多为 iOS Live；.mp4 同名多为华为/其他动态照片
-            let vdo_ext = Path::new(&files[vi].source_path)
-                .extension().and_then(|e| e.to_str())
-                .map(|e| e.to_lowercase()).unwrap_or_default();
-            let live = if vdo_ext == "mov" { LiveType::Apple } else { LiveType::Huawei };
-            files[ii].media_type = MediaType::Lpo;
-            files[ii].live_type = Some(live);
-            files[ii].video_path = Some(files[vi].source_path.clone());
-            to_remove.insert(vi);
-        }
+        primary.video_path = Some(motion.source_path.clone());
+        primary.file_size = primary.file_size.saturating_add(motion.file_size);
+        primary.revision.push('+');
+        primary.revision.push_str(&motion.revision);
+        removed.insert(vi);
     }
 
-    if should_cancel() { bail!("scan cancelled"); }
+    if should_cancel() {
+        bail!("scan cancelled");
+    }
     // 一次线性压缩，避免大量 Live Photo 配对时反复搬移整个 Vec。
     let mut index = 0;
     files.retain(|_| {
-        let keep = !to_remove.contains(&index);
+        let keep = !removed.contains(&index);
         index += 1;
         keep
     });
-    on_progress(ScanProgress { stage: "pairing", current: total, total });
+    on_progress(ScanProgress {
+        stage: "pairing",
+        current: total,
+        total,
+    });
     Ok(())
 }
 
-/// 提取视频时长（秒）。用 nom-exif TrackInfo 的 DurationMs。
-fn extract_video_duration(path: &Path) -> Option<f64> {
-    let ms = MediaSource::open(path).ok()?;
-    let mut parser = MediaParser::new();
-    let info: TrackInfo = parser.parse_track(ms).ok()?;
-    let v = info.get(TrackInfoTag::DurationMs)?;
-    // 用 Display 文本解析前导数值（毫秒），规避不同版本 EntryValue 变体差异
-    let cleaned: String = v
-        .to_string()
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let ms_val: f64 = cleaned.parse().ok()?;
-    if ms_val <= 0.0 {
-        return None;
+// 文件属性可读并不表示内容可读（例如 Windows 独占锁）。同一文件的 EXIF、XMP
+// 和视频元数据复用一个只读句柄。保留无元数据的普通媒体，明确上报 I/O 错误。
+fn read_metadata(
+    path: &Path,
+    ext: &str,
+    kind: &MediaType,
+) -> std::io::Result<(ImageMetadata, Option<f64>, bool)> {
+    let mut file = std::fs::File::open(path)?;
+    if matches!(kind, MediaType::Vdo) {
+        let (meta, duration) = extract_video_metadata(path, ext, &mut file)?;
+        return Ok((meta, duration, false));
     }
-    Some(ms_val / 1000.0)
+    let mut meta = extract_image_metadata(path, &mut file)?;
+    let mut motion = false;
+    if matches!(ext, "jpg" | "jpeg" | "jpe") {
+        let (is_motion, id) = crate::livephoto::read_xmp_data(&mut file)?;
+        meta.content_identifier = meta.content_identifier.or(id);
+        motion = is_motion;
+    }
+    Ok((meta, None, motion))
+}
+
+fn optional_metadata<T>(result: Result<T, nom_exif::Error>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        // nom-exif 内部预读已用完小文件或达到解析预算时也会产生 Io。
+        // 保留可打开的媒体，并允许后续独立解析 XMP。
+        Err(nom_exif::Error::Io(err))
+            if err.raw_os_error().is_none()
+                && matches!(
+                    err.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Unsupported
+                ) =>
+        {
+            Ok(None)
+        }
+        Err(nom_exif::Error::Io(err)) => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+fn other_track_metadata(
+    input: impl std::io::Read + std::io::Seek,
+) -> std::io::Result<Option<TrackInfo>> {
+    let Some(ms) = optional_metadata(MediaSource::seekable(input))? else {
+        return Ok(None);
+    };
+    // nom-exif 对 JPEG 的 parse_track 会读到 EOF 以寻找视频尾部。
+    // 错误的扩展名不能让任意大的 JPEG 进入该路径。
+    if ms.kind() != MediaKind::Track {
+        return Ok(None);
+    }
+    optional_metadata(MediaParser::new().parse_track(ms))
+}
+
+fn extract_video_metadata(
+    path: &Path,
+    ext: &str,
+    file: &mut std::fs::File,
+) -> std::io::Result<(ImageMetadata, Option<f64>)> {
+    let mut meta = ImageMetadata::fallback(path);
+    if matches!(ext, "mov" | "mp4" | "m4v" | "3gp" | "3g2") {
+        let movie = crate::livephoto::quicktime_details(file)?;
+        meta.content_identifier = movie.identifier;
+        if let Some(date) = movie
+            .creation_unix
+            .and_then(|stamp| DateTime::from_timestamp(stamp, 0))
+            .map(|dt| dt.with_timezone(&Local))
+            .filter(|dt| (1..=9999).contains(&dt.year()))
+        {
+            meta.capture_time = date.format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+        for (key, value) in [("品牌", movie.make), ("型号", movie.model)] {
+            if let Some(value) = value {
+                meta.exif_info.insert(key.into(), value);
+            }
+        }
+        return Ok((meta, movie.duration));
+    }
+    let Some(track) = other_track_metadata(file)? else {
+        return Ok((meta, None));
+    };
+    let duration = track
+        .get(TrackInfoTag::DurationMs)
+        .and_then(|v| v.as_u64().or_else(|| v.as_u32().map(u64::from)))
+        .filter(|&value| value > 0 && value < u64::MAX)
+        .map(|value| value as f64 / 1000.0);
+    if let Some(ts) = track
+        .get(TrackInfoTag::CreateDate)
+        .and_then(|v| v.as_datetime())
+    {
+        let utc = ts
+            .aware()
+            .map(|d| d.naive_utc())
+            .unwrap_or_else(|| ts.into_naive());
+        // QuickTime 的零时间戳指向 1904 年，不能把缺失值当作拍摄日期。
+        let local = utc.and_utc().with_timezone(&Local);
+        if utc.and_utc().timestamp() != -2_082_844_800 && (1..=9999).contains(&local.year()) {
+            meta.capture_time = local.format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+    }
+    for (key, tag) in [("品牌", TrackInfoTag::Make), ("型号", TrackInfoTag::Model)] {
+        if let Some(value) = track.get(tag).and_then(|v| v.as_str()) {
+            meta.exif_info
+                .insert(key.into(), value.chars().take(256).collect());
+        }
+    }
+    Ok((meta, duration))
 }
 
 fn file_mtime_str(path: &Path) -> String {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
-        .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|t| {
+            DateTime::<Local>::from(t)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|_| "Unknown".to_string())
 }
 
@@ -272,45 +653,79 @@ struct ImageMetadata {
     content_identifier: Option<String>,
 }
 
-/// 一次 EXIF 遍历同时收集时间、展示字段与配对标识；配对阶段不再打开原图。
-fn extract_image_metadata(path: &Path) -> ImageMetadata {
-    let mut result = ImageMetadata {
-        capture_time: file_mtime_str(path),
-        exif_info: std::collections::HashMap::new(),
-        content_identifier: None,
-    };
-    let Ok(ms) = MediaSource::open(path) else { return result; };
-    let mut parser = MediaParser::new();
-    let Ok(iter): Result<ExifIter, _> = parser.parse_exif(ms) else { return result; };
-    let mut found_time = false;
-    for entry in iter {
-        let val = entry.value().map(|v| v.to_string()).unwrap_or_default();
-        if !found_time && matches!(entry.tag().tag(), Some(ExifTag::DateTimeOriginal) | Some(ExifTag::CreateDate)) {
-            let time = entry.value().and_then(|value| value.as_datetime().map(|time| time.into_naive()))
-                .or_else(|| chrono::NaiveDateTime::parse_from_str(val.trim(), "%Y:%m:%d %H:%M:%S").ok());
-            if let Some(ndt) = time {
-                use chrono::TimeZone;
-                if let chrono::LocalResult::Single(dt) = chrono::Local.from_local_datetime(&ndt) {
-                    result.capture_time = dt.format("%Y-%m-%d %H:%M:%S").to_string();
-                    found_time = true;
-                }
-            }
-        }
-        if entry.tag().code() == 0x9999 && result.content_identifier.is_none() && !val.is_empty() {
-            result.content_identifier = Some(val.clone());
-        }
-        let map = &mut result.exif_info;
-        match entry.tag().tag() {
-            Some(ExifTag::Make)             => { map.insert("品牌".into(), val); }
-            Some(ExifTag::Model)            => { map.insert("型号".into(), val); }
-            Some(ExifTag::FNumber)          => { map.insert("光圈".into(), format!("f/{val}")); }
-            Some(ExifTag::ISOSpeedRatings)  => { map.insert("ISO".into(), val); }
-            Some(ExifTag::ExposureTime)     => { map.insert("快门".into(), val); }
-            Some(ExifTag::FocalLength)      => { map.insert("焦距".into(), val); }
-            _ => {}
+impl ImageMetadata {
+    fn fallback(path: &Path) -> Self {
+        Self {
+            capture_time: file_mtime_str(path),
+            exif_info: Default::default(),
+            content_identifier: None,
         }
     }
-    result
+}
+
+/// 一次 EXIF 遍历同时收集时间、展示字段与配对标识；配对阶段不再打开原图。
+fn extract_image_metadata(path: &Path, file: &mut std::fs::File) -> std::io::Result<ImageMetadata> {
+    let mut result = ImageMetadata::fallback(path);
+    let Some(ms) = optional_metadata(MediaSource::seekable(file))? else {
+        return Ok(result);
+    };
+    let Some(iter) = optional_metadata(MediaParser::new().parse_exif(ms))? else {
+        return Ok(result);
+    };
+    let mut found_original = false;
+    for entry in iter {
+        let tag = entry.tag().tag();
+        if matches!(
+            tag,
+            Some(ExifTag::DateTimeOriginal) | Some(ExifTag::CreateDate)
+        ) {
+            if !found_original {
+                if let Some(dt) = entry.value().and_then(|v| v.as_datetime()) {
+                    let local = dt.into_naive();
+                    if !(1..=9999).contains(&local.year()) {
+                        continue;
+                    }
+                    result.capture_time = local.format("%Y-%m-%d %H:%M:%S").to_string();
+                    found_original = tag == Some(ExifTag::DateTimeOriginal);
+                }
+            }
+            continue;
+        }
+        if tag == Some(ExifTag::MakerNote) {
+            if let Some(id) = entry
+                .value()
+                .and_then(|v| v.as_undefined())
+                .and_then(crate::livephoto::apple_identifier)
+            {
+                result.content_identifier = Some(id.to_owned());
+            }
+        }
+        if entry.tag().code() == 0x9999 && result.content_identifier.is_none() {
+            result.content_identifier = entry
+                .value()
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 256)
+                .map(str::to_owned);
+        }
+        let key = match tag {
+            Some(ExifTag::Make) => "品牌",
+            Some(ExifTag::Model) => "型号",
+            Some(ExifTag::FNumber) => "光圈",
+            Some(ExifTag::ISOSpeedRatings) => "ISO",
+            Some(ExifTag::ExposureTime) => "快门",
+            Some(ExifTag::FocalLength) => "焦距",
+            _ => continue,
+        };
+        if let Some(v) = entry.value() {
+            let mut value = v.to_string().chars().take(256).collect::<String>();
+            if key == "光圈" {
+                value.insert_str(0, "f/");
+            }
+            result.exif_info.insert(key.to_owned(), value);
+        }
+    }
+    Ok(result)
 }
 
 fn hash_str(s: &str) -> String {
@@ -334,40 +749,278 @@ mod tests {
 #[cfg(test)]
 mod progress_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    struct Fixture(std::path::PathBuf);
+    struct Fixture {
+        path: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("tidy-scan-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                path: dunce::canonicalize(dir.path()).unwrap(),
+                _dir: dir,
+            }
         }
-        fn file(&self, name: &str) { std::fs::write(self.0.join(name), []).unwrap(); }
+        fn file(&self, name: &str) {
+            std::fs::write(self.path.join(name), []).unwrap();
+        }
     }
-    impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
 
     #[test]
     fn empty_directory_reports_all_stage_boundaries() {
         let dir = Fixture::new();
         let mut progress = Vec::new();
-        assert!(scan(&dir.0, || false, |p| progress.push(p)).unwrap().is_empty());
+        assert!(scan(&dir.path, || false, |p| progress.push(p))
+            .unwrap()
+            .is_empty());
         for stage in ["discovering", "metadata", "pairing"] {
-            assert!(progress.iter().any(|p| p.stage == stage && p.current == 0 && p.total == 0));
+            assert!(progress
+                .iter()
+                .any(|p| p.stage == stage && p.current == 0 && p.total == 0));
         }
         assert_eq!(progress.last().unwrap().stage, "pairing");
+    }
+
+    // CI 不依赖 ffmpeg：构造 3 秒 QuickTime 轨道的容器元数据。
+    fn short_mov() -> Vec<u8> {
+        mov_with_id(None)
+    }
+    fn mov_with_id(id: Option<&str>) -> Vec<u8> {
+        versioned_mov(id, 0, 0, 1000, 3000)
+    }
+
+    fn versioned_mov(
+        id: Option<&str>,
+        mvhd_version: u8,
+        tkhd_version: u8,
+        scale: u32,
+        duration: u64,
+    ) -> Vec<u8> {
+        fn atom(tag: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+            let mut out = ((contents.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend(tag);
+            out.extend(contents);
+            out
+        }
+        let mut result = atom(b"ftyp", b"qt  \0\0\0\0qt  ");
+        let mut mvhd = vec![mvhd_version, 0, 0, 0];
+        let date = 3_786_912_000u32; // 2024-01-01 UTC
+        if mvhd_version == 1 {
+            mvhd.extend(u64::from(date).to_be_bytes());
+            mvhd.extend(u64::from(date).to_be_bytes());
+            mvhd.extend(scale.to_be_bytes());
+            mvhd.extend(duration.to_be_bytes());
+        } else {
+            mvhd.extend(date.to_be_bytes());
+            mvhd.extend(date.to_be_bytes());
+            mvhd.extend(scale.to_be_bytes());
+            mvhd.extend((duration as u32).to_be_bytes());
+        }
+        mvhd.extend([0; 80]);
+        let mut moov = atom(b"mvhd", &mvhd);
+        let mut tkhd = vec![0u8; if tkhd_version == 1 { 88 } else { 76 }];
+        tkhd[0] = tkhd_version;
+        tkhd.extend((480u32 << 16).to_be_bytes());
+        tkhd.extend((360u32 << 16).to_be_bytes());
+        let mut trak = atom(b"tkhd", &tkhd);
+        trak.extend(atom(b"mdia", &atom(b"hdlr", b"\0\0\0\0\0\0\0\0vide")));
+        moov.extend(atom(b"trak", &trak));
+        if let Some(id) = id {
+            let mut keys = vec![0; 4];
+            keys.extend(1u32.to_be_bytes());
+            keys.extend(atom(b"mdta", b"com.apple.quicktime.content.identifier"));
+            let mut meta = atom(b"keys", &keys);
+            let mut payload = b"\0\0\0\x01\0\0\0\0".to_vec();
+            payload.extend(id.as_bytes());
+            meta.extend(atom(
+                b"ilst",
+                &atom(&1u32.to_be_bytes(), &atom(b"data", &payload)),
+            ));
+            moov.extend(atom(b"meta", &meta));
+        }
+        result.extend(atom(b"moov", &moov));
+        result.extend(atom(b"mdat", &[1; 4096]));
+        result
+    }
+
+    #[test]
+    fn quicktime_versions_use_correct_timestamp_timescale_and_video_dimensions() {
+        let dir = Fixture::new();
+        let path = dir.path.join("p.mov");
+        let date = DateTime::from_timestamp(1_704_067_200, 0)
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        for mvhd in [0, 1] {
+            for tkhd in [0, 1] {
+                std::fs::write(&path, versioned_mov(None, mvhd, tkhd, 1000, 3000)).unwrap();
+                let files = scan(&dir.path, || false, |_| {}).unwrap();
+                assert_eq!(files[0].duration, Some(3.0));
+                assert_eq!(files[0].capture_time, date);
+            }
+        }
+        dir.file("p.jpg");
+        assert_eq!(scan(&dir.path, || false, |_| {}).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_five_digit_movie_year_falls_back_to_file_time() {
+        let dir = Fixture::new();
+        let path = dir.path.join("wrong-year.mov");
+        let mut bytes = versioned_mov(None, 1, 1, 1000, 3000);
+        let offset = bytes.windows(4).position(|w| w == b"mvhd").unwrap() + 8;
+        bytes[offset..offset + 8].copy_from_slice(&255_600_000_000u64.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let files = scan(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(files[0].capture_time, file_mtime_str(&path));
+    }
+
+    #[test]
+    fn invalid_movie_timing_or_track_version_cannot_hide_a_clip_even_with_an_identifier() {
+        let dir = Fixture::new();
+        let image = dir.path.join("p.jpg");
+        let mut packet =
+            b"http://ns.adobe.com/xap/1.0/\0<x apple-fi:Identifier='live-id' />".to_vec();
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
+        jpeg.extend(((packet.len() + 2) as u16).to_be_bytes());
+        jpeg.append(&mut packet);
+        jpeg.extend([0xff, 0xd9]);
+        std::fs::write(&image, jpeg).unwrap();
+        for (mvhd, tkhd, scale, duration) in [
+            (0, 0, 0, 3000),
+            (1, 1, 0, 3000),
+            (0, 0, 1000, 0),
+            (0, 0, 1000, u64::from(u32::MAX)),
+            (1, 1, 1000, u64::MAX),
+            (2, 1, 1000, 3000),
+            (1, 2, 1000, 3000),
+        ] {
+            std::fs::write(
+                dir.path.join("clip.mov"),
+                versioned_mov(Some("live-id"), mvhd, tkhd, scale, duration),
+            )
+            .unwrap();
+            let output = scan_with_warnings(&dir.path, || false, |_| {}).unwrap();
+            assert!(output.warnings.is_empty(), "{:?}", output.warnings);
+            let files = output.files;
+            assert_eq!(
+                files.len(),
+                2,
+                "mvhd={mvhd} tkhd={tkhd} scale={scale} duration={duration} {files:?}"
+            );
+            assert!(files
+                .iter()
+                .all(|f| f.duration.is_none() && f.video_path.is_none()));
+        }
+        std::fs::write(
+            dir.path.join("clip.mov"),
+            versioned_mov(Some("live-id"), 1, 1, 1000, 3000),
+        )
+        .unwrap();
+        assert_eq!(scan(&dir.path, || false, |_| {}).unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exclusive_lock_on_either_member_warns_and_never_publishes_the_unreadable_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Fixture::new();
+        let image = dir.path.join("p.jpg");
+        let clip = dir.path.join("p.mov");
+        image::RgbImage::new(8, 8).save(&image).unwrap();
+        std::fs::write(&clip, short_mov()).unwrap();
+        let run = || scan_with_warnings(&dir.path, || false, |_| {}).unwrap();
+        let pair = run();
+        assert!(pair.warnings.is_empty());
+        assert_eq!(pair.files.len(), 1);
+        assert!(pair.files[0].video_path.is_some());
+        for path in [&image, &clip] {
+            let lock = std::fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap();
+            let blocked = run();
+            assert_eq!(blocked.warnings.len(), 1);
+            assert!(blocked.warnings[0].contains(path.to_str().unwrap()));
+            assert_eq!(blocked.files.len(), 1);
+            assert_ne!(Path::new(&blocked.files[0].source_path), path);
+            assert!(blocked.files[0].video_path.is_none());
+            drop(lock);
+            let again = run();
+            assert!(again.warnings.is_empty());
+            assert_eq!(again.files[0].revision, pair.files[0].revision);
+        }
+    }
+
+    #[test]
+    fn jpeg_disguised_as_video_only_reads_the_sniff_header() {
+        let mut data = vec![0xff, 0xd8, 0xff, 0xd9];
+        data.resize(1024 * 1024, 0);
+        let mut input = std::io::Cursor::new(data);
+        assert!(other_track_metadata(&mut input).unwrap().is_none());
+        assert!(input.position() <= 128);
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, input.get_ref()).unwrap();
+        let movie = crate::livephoto::quicktime_details(&mut file).unwrap();
+        assert!(movie.duration.is_none());
+        assert_eq!(std::io::Seek::stream_position(&mut file).unwrap(), 8);
+    }
+
+    #[test]
+    fn maker_note_pairs_renamed_mov_only_when_track_is_usable() {
+        let dir = Fixture::new();
+        let id = "D72EBF6F-AB86-4FDA-8E21-728FFA54D852";
+        let mut jpeg = b"\xff\xd8\xff\xe0\0\x04\0\0\xff\xe1\0\x79Exif\0\0".to_vec();
+        jpeg.extend(b"MM\0\x2a\0\0\0\x08\0\x01\x87\x69\0\x04\0\0\0\x01\0\0\0\x1a\0\0\0\0");
+        jpeg.extend(b"\0\x01\x92\x7c\0\x07\0\0\0\x45\0\0\0\x2c\0\0\0\0");
+        jpeg.extend(b"Apple iOS\0\0\x01MM\0\x01\0\x11\0\x02\0\0\0\x25\0\0\0\x20\0\0\0\0");
+        jpeg.extend(id.as_bytes());
+        jpeg.extend(b"\0\xff\xd9");
+        jpeg.resize(4096, 0);
+        let image = dir.path.join("shot.jpg");
+        std::fs::write(&image, jpeg).unwrap();
+        assert_eq!(
+            extract_image_metadata(&image, &mut std::fs::File::open(&image).unwrap())
+                .unwrap()
+                .content_identifier
+                .as_deref(),
+            Some(id)
+        );
+        let movie = dir.path.join("renamed.MOV");
+        let mut clip = mov_with_id(Some(&id.to_ascii_lowercase()));
+        std::fs::write(&movie, &clip).unwrap();
+        let files = scan(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(matches!(files[0].live_type, Some(LiveType::Apple)));
+        let pos = clip.windows(4).position(|tag| tag == b"trak").unwrap();
+        clip[pos..pos + 4].copy_from_slice(b"free");
+        std::fs::write(movie, &clip).unwrap();
+        let independent = scan(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(independent.len(), 2);
     }
 
     #[test]
     fn batch_scan_reports_totals_and_preserves_unpaired_files() {
         let dir = Fixture::new();
-        for i in 0..300 { dir.file(&format!("photo-{i}.jpg")); }
-        for i in (0..300).step_by(2) { dir.file(&format!("photo-{i}.mov")); }
+        for i in 0..300 {
+            dir.file(&format!("photo-{i}.jpg"));
+        }
+        for i in (0..300).step_by(2) {
+            std::fs::write(dir.path.join(format!("photo-{i}.mov")), short_mov()).unwrap();
+        }
         dir.file("notes.txt");
         let mut progress = Vec::new();
-        let files = scan(&dir.0, || false, |p| progress.push(p)).unwrap();
+        let files = scan(&dir.path, || false, |p| progress.push(p)).unwrap();
         assert_eq!(files.len(), 300);
-        assert_eq!(files.iter().filter(|f| matches!(f.media_type, MediaType::Lpo)).count(), 150);
+        assert_eq!(
+            files
+                .iter()
+                .filter(|f| matches!(f.media_type, MediaType::Lpo))
+                .count(),
+            150
+        );
         for stage in ["metadata", "pairing"] {
             let updates: Vec<_> = progress.iter().filter(|p| p.stage == stage).collect();
             assert_eq!(updates.first().unwrap().current, 0);
@@ -383,9 +1036,16 @@ mod progress_tests {
             let dir = Fixture::new();
             dir.file("image.jpg");
             let cancelled = std::cell::Cell::new(false);
-            let error = scan(&dir.0, || cancelled.get(), |p| {
-                if p.stage == stage { cancelled.set(true); }
-            }).unwrap_err();
+            let error = scan(
+                &dir.path,
+                || cancelled.get(),
+                |p| {
+                    if p.stage == stage {
+                        cancelled.set(true);
+                    }
+                },
+            )
+            .unwrap_err();
             assert_eq!(error.to_string(), "scan cancelled");
         }
     }
@@ -393,16 +1053,16 @@ mod progress_tests {
     #[test]
     fn invalid_root_is_an_error() {
         let dir = Fixture::new();
-        assert!(scan(&dir.0.join("missing"), || false, |_| {}).is_err());
+        assert!(scan(&dir.path.join("missing"), || false, |_| {}).is_err());
         dir.file("file.jpg");
-        assert!(scan(&dir.0.join("file.jpg"), || false, |_| {}).is_err());
+        assert!(scan(&dir.path.join("file.jpg"), || false, |_| {}).is_err());
     }
     #[test]
     fn invalid_exif_preserves_mtime_fallback() {
         let dir = Fixture::new();
         dir.file("plain.jpg");
-        let path = dir.0.join("plain.jpg");
-        let files = scan(&dir.0, || false, |_| {}).unwrap();
+        let path = dir.path.join("plain.jpg");
+        let files = scan(&dir.path, || false, |_| {}).unwrap();
         assert_eq!(files[0].capture_time, file_mtime_str(&path));
         assert!(files[0].exif_info.is_empty());
     }
@@ -410,7 +1070,8 @@ mod progress_tests {
     #[test]
     fn one_exif_pass_extracts_time_camera_and_identifier() {
         let dir = Fixture::new();
-        let fields: [(u16, &[u8]); 3] = [
+        let fields: [(u16, &[u8]); 4] = [
+            (0x9004, b"2020:03:04 11:11:11\0"),
             (0x010f, b"CameraBrand\0"),
             (0x9003, b"2024:05:06 12:34:56\0"),
             (0x9999, b"content-identifier-123\0"),
@@ -426,34 +1087,229 @@ mod progress_tests {
             offset += value.len();
         }
         tiff.extend_from_slice(&0u32.to_le_bytes());
-        for (_, value) in fields { tiff.extend_from_slice(value); }
+        for (_, value) in fields {
+            tiff.extend_from_slice(value);
+        }
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1];
         jpeg.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
         jpeg.extend_from_slice(b"Exif\0\0");
         jpeg.extend_from_slice(&tiff);
         jpeg.extend_from_slice(&[0xff, 0xd9]);
-        let path = dir.0.join("exif.jpg");
+        let path = dir.path.join("exif.jpg");
         jpeg.resize(4096, 0);
         std::fs::write(&path, jpeg).unwrap();
-        let meta = extract_image_metadata(&path);
+        let meta = extract_image_metadata(&path, &mut std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(meta.capture_time, "2024-05-06 12:34:56");
-        assert_eq!(meta.exif_info.get("品牌").map(String::as_str), Some("CameraBrand"));
-        assert_eq!(meta.content_identifier.as_deref(), Some("content-identifier-123"));
+        assert_eq!(
+            meta.exif_info.get("品牌").map(String::as_str),
+            Some("CameraBrand")
+        );
+        assert_eq!(
+            meta.content_identifier.as_deref(),
+            Some("content-identifier-123")
+        );
     }
 
     #[test]
     fn cached_identifiers_pair_different_names_without_reopening_files() {
         let make = |path: &str, media_type| ScannedFile {
-            id: path.into(), source_path: path.into(), media_type,
-            capture_time: "Unknown".into(), file_size: 0,
-            live_type: None, video_path: None, duration: None,
+            id: path.into(),
+            revision: String::new(),
+            source_path: path.into(),
+            media_type,
+            capture_time: "Unknown".into(),
+            file_size: 0,
+            live_type: None,
+            video_path: None,
+            duration: None,
             exif_info: Default::default(),
         };
-        let mut files = vec![make("/nonexistent/photo.jpg", MediaType::Img), make("/nonexistent/clip.mov", MediaType::Vdo)];
-        pair_live_photos(&mut files, vec![Some("live-id".into()), Some("live-id".into())], &|| false, &mut |_| {}).unwrap();
+        let mut files = vec![
+            make("/nonexistent/photo.jpg", MediaType::Img),
+            make("/nonexistent/clip.mov", MediaType::Vdo),
+        ];
+        files[1].duration = Some(3.0);
+        pair_live_photos(
+            &mut files,
+            vec![Some("live-id".into()), Some("live-id".into())],
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
         assert_eq!(files.len(), 1);
         assert!(matches!(files[0].live_type, Some(LiveType::Apple)));
-        assert_eq!(files[0].video_path.as_deref(), Some("/nonexistent/clip.mov"));
+        assert_eq!(
+            files[0].video_path.as_deref(),
+            Some("/nonexistent/clip.mov")
+        );
+    }
+
+    #[test]
+    fn selected_dot_root_is_scanned_and_nested_hidden_folders_are_skipped() {
+        let dir = tempfile::Builder::new()
+            .prefix(".tidy-test")
+            .tempdir()
+            .unwrap();
+        std::fs::create_dir(dir.path().join(".hidden")).unwrap();
+        for name in ["kept.jpg", ".hidden/x.jpg", ".skip.jpg"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+        let output = scan_with_warnings(dir.path(), || false, |_| {}).unwrap();
+        assert!(output.warnings.is_empty());
+        assert_eq!(output.files.len(), 1);
+        assert!(output.files[0].source_path.ends_with("kept.jpg"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hidden_children_are_skipped_but_selected_root_is_scanned() {
+        use windows::{
+            core::HSTRING,
+            Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN},
+        };
+        let dir = Fixture::new();
+        let subdir = dir.path.join("nested");
+        std::fs::create_dir(&subdir).unwrap();
+        dir.file("nested/inside.jpg");
+        dir.file("outside.jpg");
+        dir.file("skip.jpg");
+        for path in [&dir.path, &subdir, &dir.path.join("skip.jpg")] {
+            unsafe {
+                SetFileAttributesW(&HSTRING::from(path.as_os_str()), FILE_ATTRIBUTE_HIDDEN)
+                    .unwrap();
+            }
+        }
+        let files = scan(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].source_path.ends_with("outside.jpg"));
+        assert_eq!(scan(&subdir, || false, |_| {}).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn disappeared_files_generate_bounded_warnings() {
+        let dir = Fixture::new();
+        for i in 0..12 {
+            dir.file(&format!("{i}.jpg"));
+        }
+        let output = scan_with_warnings(
+            &dir.path,
+            || false,
+            |p| {
+                if p.stage == "metadata" && p.current == 0 {
+                    for i in 0..12 {
+                        std::fs::remove_file(dir.path.join(format!("{i}.jpg"))).unwrap();
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert!(output.files.is_empty());
+        assert_eq!(output.warnings.len(), 9);
+        assert_eq!(output.warnings.last().unwrap(), "另有 4 条扫描警告");
+    }
+
+    #[test]
+    fn generic_mp4_and_ambiguous_pairs_stay_independent() {
+        let dir = Fixture::new();
+        for name in [
+            "photo.jpg",
+            "photo.mp4",
+            "x.heic",
+            "x.dng",
+            "x.mov",
+            "video.png",
+            "video.mov",
+        ] {
+            dir.file(name);
+        }
+        let files = scan(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(files.len(), 7);
+        assert!(files.iter().all(|file| file.video_path.is_none()));
+    }
+
+    #[test]
+    fn name_cannot_override_conflicting_ids_or_long_clip() {
+        let dir = Fixture::new();
+        for name in ["test.jpg", "other.mov"] {
+            dir.file(name);
+        }
+        let mut files = scan(&dir.path, || false, |_| {}).unwrap();
+        for f in &mut files {
+            f.source_path = f.source_path.replace("other.mov", "test.mov");
+            f.duration = Some(3.0);
+        }
+        pair_live_photos(
+            &mut files,
+            vec![Some("aa".into()), Some("bb".into())],
+            &|| false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(files.len(), 2);
+        for f in &mut files {
+            f.duration = Some(6.0);
+        }
+        pair_live_photos(&mut files, vec![None, None], &|| false, &mut |_| {}).unwrap();
+        assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn paired_revision_and_total_size_include_both_members() {
+        let dir = Fixture::new();
+        let image = dir.path.join("photo.jpg");
+        let video = dir.path.join("photo.mov");
+        std::fs::write(&image, [1, 2]).unwrap();
+        std::fs::write(&video, short_mov()).unwrap();
+        let files = scan(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_size, 2 + short_mov().len() as u64);
+        assert_eq!(files[0].revision, revision(&image, Some(&video)).unwrap());
+        std::fs::write(&video, [1, 2, 3, 4]).unwrap();
+        assert_ne!(files[0].revision, revision(&image, Some(&video)).unwrap());
+        assert_eq!(
+            revision(&image, None).unwrap(),
+            revision(&image, Some(&image)).unwrap()
+        );
+    }
+
+    #[test]
+    fn empty_corrupt_or_missing_video_track_does_not_hide_photo() {
+        let dir = Fixture::new();
+        let mut no_video = short_mov();
+        let pos = no_video.windows(4).position(|s| s == b"vide").unwrap();
+        no_video[pos..pos + 4].copy_from_slice(b"soun");
+        let mut truncated = short_mov();
+        truncated.truncate(truncated.len() - 32);
+        for (i, bytes) in [vec![], vec![1; 8192], no_video, truncated]
+            .into_iter()
+            .enumerate()
+        {
+            image::RgbImage::new(8, 8)
+                .save(dir.path.join(format!("x{i}.jpg")))
+                .unwrap();
+            std::fs::write(dir.path.join(format!("x{i}.mov")), bytes).unwrap();
+        }
+        let files = scan(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(files.len(), 8);
+        assert!(files.iter().all(|f| f.video_path.is_none()));
+    }
+
+    #[test]
+    fn replacement_with_same_mtime_and_length_changes_revision() {
+        let dir = Fixture::new();
+        let path = dir.path.join("a.jpg");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        let old_time =
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&path).unwrap());
+        let old = revision(&path, None).unwrap();
+        std::fs::rename(&path, dir.path.join("a-old")).unwrap();
+        std::fs::write(&path, [4, 5, 6]).unwrap();
+        filetime::set_file_mtime(&path, old_time).unwrap();
+        assert_eq!(
+            old_time,
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&path).unwrap())
+        );
+        assert_ne!(old, revision(&path, None).unwrap());
     }
 
     /// Metadata-only synthetic workload, not a 100 GiB image decode benchmark.
@@ -463,19 +1319,47 @@ mod progress_tests {
     fn scan_20k_files_and_sparse_100gib() {
         use std::io::Write;
         let dir = Fixture::new();
-        for i in 0..20_000 { dir.file(&format!("photo-{i}.jpg")); }
-        let sparse_path = dir.0.join("sparse-100gib.jpg");
+        for i in 0..20_000 {
+            dir.file(&format!("photo-{i}.jpg"));
+        }
+        let sparse_path = dir.path.join("sparse-100gib.jpg");
         let mut sparse = std::fs::File::create(&sparse_path).unwrap();
         sparse.write_all(&[0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        // NTFS 普通文件的 set_len 可能预留全部空间。先显式开启并确认稀疏属性。
+        #[cfg(windows)]
+        {
+            use std::os::windows::{fs::MetadataExt, process::CommandExt};
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
+            let util = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/fsutil.exe");
+            let status = std::process::Command::new(util)
+                .args(["sparse", "setflag"])
+                .arg(&sparse_path)
+                .creation_flags(0x08000000)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_ne!(
+                sparse.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE.0,
+                0
+            );
+        }
         sparse.set_len(100 * 1024 * 1024 * 1024).unwrap();
         drop(sparse);
         let start = std::time::Instant::now();
         let mut updates = 0;
-        let files = scan(&dir.0, || false, |_| updates += 1).unwrap();
+        let files = scan(&dir.path, || false, |_| updates += 1).unwrap();
         assert_eq!(files.len(), 20_001);
-        assert_eq!(files.iter().map(|f| f.file_size).sum::<u64>(), 100 * 1024 * 1024 * 1024);
+        assert_eq!(
+            files.iter().map(|f| f.file_size).sum::<u64>(),
+            100 * 1024 * 1024 * 1024
+        );
         assert!(updates >= 6);
-        println!("metadata-only: {} files, 100 GiB sparse logical size, {:?}, {} progress updates", files.len(), start.elapsed(), updates);
+        println!(
+            "metadata-only: {} files, 100 GiB sparse logical size, {:?}, {} progress updates",
+            files.len(),
+            start.elapsed(),
+            updates
+        );
     }
-
 }

@@ -1,11 +1,11 @@
 //! 便携设备（MTP）导入：枚举设备/目录 → 复制选定项到会话临时目录 → 交给现有扫描链路。
 //!
-//! 由阶段 0 PoC（poc.rs）正式化而来。Windows-only，COM 工作跑在专用 STA 线程
+//! Windows-only，COM 工作跑在专用 STA 线程
 //! （`IFileOperation` 强制 STA）。MTP 内部对象用 PIDL（hex 序列化）作为跨调用句柄
 //! （parsing name 对 MTP 深层会 E_INVALIDARG）。
 //!
 //! 进度：复制由 `IFileOperation` 整体执行（已验证可靠），用一个监控线程轮询临时目录
-//! 文件数/字节数上报，避免实现繁琐的 `IFileOperationProgressSink`。取消会在文件边界生效；统计期间也检查取消。
+//! 文件数和字节数。进度回调检查取消及逐项失败，最终重新核对数量。
 
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -83,24 +83,24 @@ pub fn pd_cancel_import() {
     imp::request_cancel();
 }
 
-/// 清理某次导入的会话临时目录。仅允许删除 `%TEMP%/muffin-tidy-import` 下的目录。
-#[tauri::command]
-pub fn pd_cleanup(temp_dir: String) -> Result<(), String> {
-    let path = std::path::PathBuf::from(temp_dir);
-    let mut owned = COMPLETED_DIRS.lock().map_err(|_| "会话目录锁不可用")?;
-    if !owned.contains(&path) {
-        return Err("拒绝清理：不是本次应用创建且已完成的导入目录".into());
+#[cfg(any(windows, test))]
+fn ensure_directory(dir: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("临时目录已被替换或重定向".into());
     }
-    validate_session_path(&path)?;
-    std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?;
-    owned.remove(&path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err("临时目录不能是重解析点".into());
+        }
+    }
     Ok(())
 }
 
-static COMPLETED_DIRS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-
+#[cfg(any(windows, test))]
 fn validate_session_path(path: &std::path::Path) -> Result<(), String> {
     let base = std::env::temp_dir().join("muffin-tidy-import");
     if path.parent() != Some(base.as_path())
@@ -110,11 +110,10 @@ fn validate_session_path(path: &std::path::Path) -> Result<(), String> {
     {
         return Err("拒绝清理：必须是导入根目录的直接子目录".into());
     }
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.is_dir()
-        || metadata.file_type().is_symlink()
-        || path.canonicalize().map_err(|e| e.to_string())?.parent()
-            != Some(base.canonicalize().map_err(|e| e.to_string())?.as_path())
+    ensure_directory(&base)?;
+    ensure_directory(path)?;
+    if path.canonicalize().map_err(|e| e.to_string())?.parent()
+        != Some(base.canonicalize().map_err(|e| e.to_string())?.as_path())
     {
         return Err("拒绝清理：目录已被替换或重定向".into());
     }
@@ -144,26 +143,198 @@ fn validate_pidl(bytes: &[u8]) -> Result<(), String> {
     Err("PIDL 缺少终止符".into())
 }
 
+// 临时目录所有权只由当前导入任务持有。成功后不暴露递归删除命令。
 #[cfg(any(windows, test))]
-fn create_session_dir() -> std::io::Result<std::path::PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir().join("muffin-tidy-import");
-    std::fs::create_dir_all(&base)?;
-    loop {
-        let name = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = base.join(name);
-        match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(path),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+static COMPLETED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, ImportSession>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// 当前进程内完成且未被替换的导入会话。拒绝仅凭目录名称冒充导入结果。
+pub fn is_completed_session(path: &std::path::Path) -> bool {
+    #[cfg(any(windows, test))]
+    {
+        let Ok(canonical) = dunce::canonicalize(path) else {
+            return false;
+        };
+        let session = COMPLETED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&canonical)
+            .cloned();
+        session.is_some_and(|s| {
+            s.verify().is_ok() && dunce::canonicalize(s.path).is_ok_and(|p| p == canonical)
+        })
+    }
+    #[cfg(not(any(windows, test)))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone)]
+struct ImportSession {
+    path: std::path::PathBuf,
+    #[cfg(windows)]
+    id: (u32, u32, u32),
+    #[cfg(all(test, unix))]
+    id: (u64, u64),
+}
+
+#[cfg(any(windows, test))]
+impl ImportSession {
+    fn create() -> anyhow::Result<Self> {
+        let base = std::env::temp_dir().join("muffin-tidy-import");
+        std::fs::create_dir_all(&base)?;
+        ensure_directory(&base).map_err(anyhow::Error::msg)?;
+        let path = tempfile::Builder::new()
+            .prefix("session-")
+            .tempdir_in(&base)?
+            .keep();
+        validate_session_path(&path).map_err(anyhow::Error::msg)?;
+        let id = Self::identity(&path)?;
+        Ok(Self { path, id })
+    }
+
+    #[cfg(windows)]
+    fn identity(path: &std::path::Path) -> anyhow::Result<(u32, u32, u32)> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?;
+        }
+        Ok((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+
+    #[cfg(all(test, unix))]
+    fn identity(path: &std::path::Path) -> anyhow::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    fn verify(&self) -> anyhow::Result<()> {
+        validate_session_path(&self.path).map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(Self::identity(&self.path)? == self.id, "会话目录已被替换");
+        Ok(())
+    }
+
+    // 将“复制返回成功”和“可以打开工作集”分开。最终统计期间也允许取消。
+    fn finish_copy(
+        self,
+        copy: anyhow::Result<bool>,
+        expected: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> anyhow::Result<Option<(usize, u64)>> {
+        self.verify()?;
+        let outcome = match copy {
+            _ if cancelled() => Ok(None),
+            Ok(true) => Ok(None),
+            Err(error) => Err(error),
+            Ok(false) => {
+                let counted = inspect_import(&self.path, &cancelled, true);
+                if cancelled() {
+                    Ok(None)
+                } else {
+                    counted.and_then(|(n, bytes)| {
+                        anyhow::ensure!(
+                            n == expected && n > 0,
+                            "设备内容变化或导入不完整，预期 {expected} 个文件，实际复制 {n} 个"
+                        );
+                        Ok(Some((n, bytes)))
+                    })
+                }
+            }
+        };
+        if let Ok(Some(counts)) = outcome {
+            self.complete()?;
+            return Ok(Some(counts));
+        }
+        let path = self.path.clone();
+        if let Err(cleanup) = self.discard() {
+            let reason = outcome
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "导入已取消".into());
+            anyhow::bail!("{reason}，临时目录清理失败 {}：{cleanup}", path.display());
+        }
+        outcome
+    }
+
+    fn complete(self) -> anyhow::Result<()> {
+        self.verify()?;
+        let path = dunce::canonicalize(&self.path)?;
+        COMPLETED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path, self);
+        Ok(())
+    }
+
+    fn discard(self) -> anyhow::Result<()> {
+        self.verify()?;
+        std::fs::remove_dir_all(&self.path)?;
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+fn dir_stat(dir: &std::path::Path, cancelled: impl Fn() -> bool) -> anyhow::Result<(usize, u64)> {
+    // 进度采样时，正在写入的合法媒体也可能仍是空文件。
+    inspect_import(dir, cancelled, false)
+}
+
+#[cfg(any(windows, test))]
+fn inspect_import(
+    dir: &std::path::Path,
+    cancelled: impl Fn() -> bool,
+    final_check: bool,
+) -> anyhow::Result<(usize, u64)> {
+    let mut n = 0usize;
+    let mut bytes = 0u64;
+    for entry in walkdir::WalkDir::new(dir).follow_root_links(false) {
+        if cancelled() {
+            anyhow::bail!("统计已取消");
+        }
+        let entry = entry?;
+        anyhow::ensure!(!entry.path_is_symlink(), "导入目录中存在链接");
+        if entry.file_type().is_file() {
+            n += 1;
+            let size = entry.metadata()?.len();
+            if final_check && size == 0 {
+                let ext = entry
+                    .path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if crate::scanner::IMG_EXTS.contains(&ext.as_str())
+                    || crate::scanner::VDO_EXTS.contains(&ext.as_str())
+                {
+                    anyhow::bail!(
+                        "设备导入的媒体为空，请检查原件和连接后重试：{}",
+                        entry.path().display()
+                    );
+                }
+            }
+            bytes = bytes.saturating_add(size);
         }
     }
+    Ok((n, bytes))
 }
 
 #[cfg(any(windows, test))]
@@ -220,7 +391,6 @@ mod import_control {
 mod imp {
     use super::{ImportProgress, ImportResult, PortableEntry};
     use anyhow::{anyhow, Result};
-    use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -237,7 +407,8 @@ mod imp {
         BHID_EnumItems, FOLDERID_ComputerFolder, FileOperation, IEnumShellItems, IFileOperation,
         IFileOperationProgressSink, IFileOperationProgressSink_Impl, ILFree, ILGetSize, IShellItem,
         SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject,
-        SHGetKnownFolderItem, FOF_NO_UI, KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY,
+        SHGetKnownFolderItem, FOF_NO_UI, FOF_RENAMEONCOLLISION, KF_FLAG_DEFAULT, SIGDN,
+        SIGDN_NORMALDISPLAY,
     };
 
     use super::import_control::is_cancelled;
@@ -258,7 +429,10 @@ mod imp {
         }
         fn FinishOperations(&self, hrresult: HRESULT) -> windows::core::Result<()> {
             if hrresult.is_err() {
-                *self.failed.lock().unwrap() = Some(hrresult);
+                self.failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(hrresult);
             }
             Ok(())
         }
@@ -323,7 +497,10 @@ mod imp {
             _psinewlycreated: Ref<'_, IShellItem>,
         ) -> windows::core::Result<()> {
             if hrcopy.is_err() {
-                *self.failed.lock().unwrap() = Some(hrcopy);
+                self.failed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(hrcopy);
             }
             Ok(())
         }
@@ -395,6 +572,33 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn shell_reports_first_copy_failure_even_when_final_result_is_an_abort() {
+        for (code, reason) in [
+            (0x8007_048Fu32, "USB"),
+            (0x8007_0070, "磁盘空间不足"),
+            (0x8007_0005, "设备"),
+        ] {
+            let failed = Arc::new(std::sync::Mutex::new(None));
+            let sink: IFileOperationProgressSink = CancelSink {
+                failed: failed.clone(),
+            }
+            .into();
+            let failure = HRESULT(code as i32);
+            unsafe {
+                sink.PostCopyItem(0, None, None, PCWSTR::null(), failure, None)
+                    .unwrap();
+                sink.FinishOperations(E_ABORT).unwrap();
+            }
+            let first = failed.lock().unwrap().unwrap();
+            assert_eq!(first, failure);
+            assert!(
+                friendly_copy_error(&windows::core::Error::from_hresult(first)).contains(reason)
+            );
+        }
+    }
+
     /// 在专用 STA 线程上执行 COM 闭包：IFileOperation 强制要求 STA。
     fn run_sta<T, F>(f: F) -> Result<T>
     where
@@ -437,29 +641,50 @@ mod imp {
         Ok(hex)
     }
 
+    // 只允许使用本进程枚举过的设备节点，不能由前端任意构造 Shell 路径。
+    static ISSUED_HANDLES: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashSet<[u8; 32]>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+    fn digest(handle: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(handle.as_bytes()).into()
+    }
+
     unsafe fn item_from_handle(handle: &str) -> Result<IShellItem> {
         if handle.len() > 131072 {
             return Err(anyhow!("句柄过长"));
         }
+        if !ISSUED_HANDLES
+            .lock()
+            .map_err(|_| anyhow!("设备列表不可用"))?
+            .contains(&digest(handle))
+        {
+            return Err(anyhow!("设备句柄无效，请刷新设备列表"));
+        }
         let bytes = hex::decode(handle).map_err(|_| anyhow!("非法句柄"))?;
         super::validate_pidl(&bytes).map_err(anyhow::Error::msg)?;
-        Ok(SHCreateItemFromIDList(bytes.as_ptr() as *const ITEMIDLIST)?)
+        let item: IShellItem = SHCreateItemFromIDList(bytes.as_ptr() as *const ITEMIDLIST)?;
+        anyhow::ensure!(
+            (item.GetAttributes(SFGAO_FILESYSTEM)? & SFGAO_FILESYSTEM).0 == 0,
+            "不支持本地文件系统节点"
+        );
+        Ok(item)
     }
 
     /// 递归统计某项下的文件数（文件夹则枚举子项，文件计 1）。
-    fn count_item_files(item: &IShellItem) -> Result<usize> {
+    fn count_item_files(item: &IShellItem, depth: usize) -> Result<usize> {
+        anyhow::ensure!(depth < 128, "便携设备目录层级异常");
         if is_cancelled() {
             return Err(anyhow!("导入已取消"));
         }
         unsafe {
-            let attrs = item.GetAttributes(SFGAO_FOLDER)?;
+            let attrs = item.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM)?;
+            anyhow::ensure!((attrs & SFGAO_FILESYSTEM).0 == 0, "不支持本地文件系统节点");
             if (attrs & SFGAO_FOLDER).0 == 0 {
                 return Ok(1);
             }
-            let enumer: IEnumShellItems = match item.BindToHandler(None, &BHID_EnumItems) {
-                Ok(e) => e,
-                Err(e) => return Err(e.into()),
-            };
+            let enumer: IEnumShellItems = item.BindToHandler(None, &BHID_EnumItems)?;
             let mut n = 0;
             loop {
                 let mut buf: [Option<IShellItem>; 1] = [None];
@@ -468,28 +693,11 @@ mod imp {
                 if fetched == 0 {
                     break;
                 }
-                if let Some(child) = buf[0].take() {
-                    n += count_item_files(&child)?;
-                }
+                let child = buf[0].take().ok_or_else(|| anyhow!("设备枚举返回空条目"))?;
+                n += count_item_files(&child, depth + 1)?;
             }
             Ok(n)
         }
-    }
-
-    /// 统计本地目录的文件数与总字节（监控进度用）。
-    fn dir_stat(dir: &Path) -> (usize, u64) {
-        let mut n = 0usize;
-        let mut b = 0u64;
-        for e in walkdir::WalkDir::new(dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if e.file_type().is_file() {
-                n += 1;
-                b += e.metadata().map(|m| m.len()).unwrap_or(0);
-            }
-        }
-        (n, b)
     }
 
     pub fn browse(parent_id: Option<String>) -> Result<Vec<PortableEntry>> {
@@ -511,17 +719,15 @@ mod imp {
                 if fetched == 0 {
                     break;
                 }
-                let Some(item) = buf[0].take() else { break };
+                let item = buf[0].take().ok_or_else(|| anyhow!("设备枚举返回空条目"))?;
                 let attrs = item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER)?;
                 let is_filesystem = (attrs & SFGAO_FILESYSTEM).0 != 0;
                 let is_folder = (attrs & SFGAO_FOLDER).0 != 0;
                 // 顶层只保留便携设备：非文件系统的可展开项（过滤掉本地磁盘/库）
-                if devices_only && (is_filesystem || !is_folder) {
+                if is_filesystem || (devices_only && !is_folder) {
                     continue;
                 }
-                let Ok(id) = item_to_handle(&item) else {
-                    continue;
-                };
+                let id = item_to_handle(&item)?;
                 out.push(PortableEntry {
                     name: display_name(&item, SIGDN_NORMALDISPLAY),
                     id,
@@ -529,6 +735,10 @@ mod imp {
                     is_filesystem,
                 });
             }
+            let mut issued = ISSUED_HANDLES
+                .lock()
+                .map_err(|_| anyhow!("设备列表不可用"))?;
+            issued.extend(out.iter().map(|e| digest(&e.id)));
             Ok(out)
         })
     }
@@ -559,8 +769,11 @@ mod imp {
         let count_result = run_sta(move || unsafe {
             let mut n = 0;
             for id in &ids {
+                if is_cancelled() {
+                    break;
+                }
                 let it = item_from_handle(id)?;
-                n += count_item_files(&it)?;
+                n += count_item_files(&it, 0)?;
             }
             Ok(n)
         });
@@ -584,7 +797,13 @@ mod imp {
         });
 
         // 2) 会话临时目录
-        let temp_dir = super::create_session_dir()?;
+        let session = super::ImportSession::create()?;
+        let temp_dir = session.path.clone();
+
+        let dst_str = temp_dir
+            .to_str()
+            .ok_or_else(|| anyhow!("临时目录路径不可用"))?
+            .to_owned();
 
         // 3) 监控线程：轮询临时目录已落地的文件数/字节数 → 进度
         let stop = Arc::new(AtomicBool::new(false));
@@ -594,7 +813,13 @@ mod imp {
             let dir = temp_dir.clone();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    let (n, b) = dir_stat(&dir);
+                    let Ok((n, b)) = super::dir_stat(&dir, || stop.load(Ordering::Relaxed)) else {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    };
                     let _ = ch.send(ImportProgress {
                         phase: "copying".into(),
                         done_files: n,
@@ -609,12 +834,11 @@ mod imp {
         // 4) STA 线程执行复制（IFileOperation，已验证可靠）。挂载取消回调；
         //    闭包返回 Ok(true)=被取消 / Ok(false)=正常完成 / Err=真实失败（已映射为友好提示）。
         let ids = item_ids;
-        let dst_str = temp_dir.to_string_lossy().to_string();
         let copy_res: Result<bool> = run_sta(move || unsafe {
             let dst: IShellItem =
                 SHCreateItemFromParsingName(&HSTRING::from(dst_str.as_str()), None)?;
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            op.SetOperationFlags(FOF_NO_UI)?;
+            op.SetOperationFlags(FOF_NO_UI | FOF_RENAMEONCOLLISION)?;
 
             // 注册取消回调：PreCopyItem 见到取消标志即返回 E_ABORT 中止整批操作
             let failed = Arc::new(std::sync::Mutex::new(None));
@@ -625,6 +849,9 @@ mod imp {
             let cookie = op.Advise(&sink)?;
 
             for id in &ids {
+                if is_cancelled() {
+                    return Ok(true);
+                }
                 let src = item_from_handle(id)?;
                 op.CopyItem(&src, &dst, PCWSTR::null(), None)?;
             }
@@ -637,59 +864,30 @@ mod imp {
             if is_cancelled() {
                 return Ok(true);
             }
-            if let Some(hr) = *failed.lock().unwrap() {
+            if let Some(hr) = *failed.lock().unwrap_or_else(|e| e.into_inner()) {
                 return Err(anyhow!(friendly_copy_error(
                     &windows::core::Error::from_hresult(hr)
                 )));
             }
+            perform.map_err(|e| anyhow!(friendly_copy_error(&e)))?;
             if op.GetAnyOperationsAborted()?.as_bool() {
                 return Err(anyhow!("设备复制未完成，请检查连接和磁盘空间"));
             }
-            match perform {
-                Ok(()) => Ok(false),
-                Err(e) => Err(anyhow!(friendly_copy_error(&e))),
-            }
+            Ok(false)
         });
 
         // 5) 停止监控（无论成败），再处理复制结果
         stop.store(true, Ordering::Relaxed);
         let _ = monitor.join();
-        let cancelled = match copy_res {
-            Ok(value) => value,
-            Err(error) => {
-                if let Err(cleanup) = std::fs::remove_dir_all(&temp_dir) {
-                    return Err(anyhow!(
-                        "{error}；临时目录清理失败 {}：{cleanup}",
-                        temp_dir.display()
-                    ));
-                }
-                return Err(error);
-            }
-        };
-
-        if cancelled {
-            // 用户取消：清理半成品临时目录，静默返回（前端据 cancelled 回到浏览态）
-            std::fs::remove_dir_all(&temp_dir)
-                .map_err(|e| anyhow!("取消后清理失败 {}：{e}", temp_dir.display()))?;
+        let Some((final_n, final_b)) = session.finish_copy(copy_res, total_files, is_cancelled)?
+        else {
             return Ok(ImportResult {
                 temp_dir: String::new(),
                 file_count: 0,
                 elapsed_ms: start.elapsed().as_millis(),
                 cancelled: true,
             });
-        }
-
-        let (final_n, final_b) = dir_stat(&temp_dir);
-        if final_n < total_files {
-            std::fs::remove_dir_all(&temp_dir)?;
-            return Err(anyhow!(
-                "导入不完整：预期 {total_files} 个文件，实际复制 {final_n} 个，请重新选择后重试"
-            ));
-        }
-        super::COMPLETED_DIRS
-            .lock()
-            .map_err(|_| anyhow!("会话目录锁不可用"))?
-            .insert(temp_dir.clone());
+        };
         let _ = ch.send(ImportProgress {
             phase: "done".into(),
             done_files: final_n,
@@ -725,15 +923,101 @@ mod tests {
     }
     #[test]
     fn sessions_are_unique_and_cleanup_requires_ownership() {
-        let first = create_session_dir().unwrap();
-        let second = create_session_dir().unwrap();
-        assert_ne!(first, second);
-        assert!(pd_cleanup(first.to_string_lossy().into()).is_err());
-        COMPLETED_DIRS.lock().unwrap().insert(first.clone());
-        assert!(pd_cleanup(first.to_string_lossy().into()).is_ok());
-        assert!(second.exists());
-        std::fs::remove_dir(second).unwrap();
+        let first = ImportSession::create().unwrap();
+        let second = ImportSession::create().unwrap();
+        assert_ne!(first.path, second.path);
+        first.discard().unwrap();
+        assert!(second.path.exists());
+        second.discard().unwrap();
     }
+
+    #[test]
+    fn only_completed_sessions_with_unchanged_identity_are_authorized() {
+        let session = ImportSession::create().unwrap();
+        let path = session.path.clone();
+        let original = path.with_extension("done");
+        assert!(!is_completed_session(&path));
+        session.complete().unwrap();
+        assert!(is_completed_session(&path));
+        std::fs::create_dir(path.join("nested")).unwrap();
+        assert!(!is_completed_session(&path.join("nested")));
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!is_completed_session(&path));
+        assert!(!is_completed_session(&original));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&original).unwrap();
+    }
+
+    #[test]
+    fn cleanup_rejects_replaced_directory_at_same_path() {
+        let session = ImportSession::create().unwrap();
+        let original = session.path.with_extension("old");
+        let path = session.path.clone();
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), "data").unwrap();
+        assert!(session.discard().is_err());
+        assert!(path.join("keep").exists());
+        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir(original).unwrap();
+    }
+
+    #[test]
+    fn final_counts_cannot_silently_skip_errors_or_cancellation() {
+        let session = ImportSession::create().unwrap();
+        let path = session.path.clone();
+        std::fs::write(path.join("x.mov"), [1, 2, 3]).unwrap();
+        assert_eq!(dir_stat(&path, || false).unwrap(), (1, 3));
+        assert!(dir_stat(&path, || true).is_err());
+        session.discard().unwrap();
+        assert!(dir_stat(&path, || false).is_err());
+    }
+
+    #[test]
+    fn failed_disconnected_short_or_cancelled_import_never_becomes_a_workspace() {
+        for (result, expected, cancelled) in [
+            (Err(anyhow::anyhow!("USB disconnected")), 1, false),
+            (Ok(false), 2, false),
+            (Ok(true), 1, true),
+            (Ok(false), 1, true),
+        ] {
+            let session = ImportSession::create().unwrap();
+            let dir = session.path.clone();
+            std::fs::write(dir.join("partial.jpg"), b"partial").unwrap();
+            let outcome = session.finish_copy(result, expected, || cancelled);
+            if cancelled {
+                assert_eq!(outcome.unwrap(), None);
+            } else {
+                let error = outcome.unwrap_err().to_string();
+                assert!(error.contains("USB") || error.contains("不完整"));
+            }
+            assert!(!dir.exists());
+            assert!(!is_completed_session(&dir));
+        }
+    }
+
+    #[test]
+    fn empty_media_is_only_rejected_at_completion_and_empty_sidecars_are_allowed() {
+        let session = ImportSession::create().unwrap();
+        let dir = session.path.clone();
+        std::fs::write(dir.join("photo.JPG"), []).unwrap();
+        std::fs::write(dir.join("note.xmp"), []).unwrap();
+        assert_eq!(dir_stat(&dir, || false).unwrap(), (2, 0));
+        let err = session.finish_copy(Ok(false), 2, || false).unwrap_err();
+        assert!(err.to_string().contains("媒体为空"));
+        assert!(!is_completed_session(&dir) && !dir.exists());
+
+        let session = ImportSession::create().unwrap();
+        std::fs::write(session.path.join("photo.JPG"), b"image").unwrap();
+        std::fs::write(session.path.join("note.xmp"), []).unwrap();
+        assert_eq!(
+            inspect_import(&session.path, || false, true).unwrap(),
+            (2, 5)
+        );
+        session.discard().unwrap();
+    }
+
     #[test]
     fn cleanup_rejects_root_and_traversal() {
         let root = std::env::temp_dir().join("muffin-tidy-import");
@@ -743,16 +1027,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cleanup_does_not_follow_replaced_directory_symlink() {
-        let session = create_session_dir().unwrap();
-        let other = create_session_dir().unwrap();
-        std::fs::write(other.join("keep"), "original").unwrap();
-        COMPLETED_DIRS.lock().unwrap().insert(session.clone());
-        std::fs::remove_dir(&session).unwrap();
-        std::os::unix::fs::symlink(&other, &session).unwrap();
-        assert!(pd_cleanup(session.to_string_lossy().into()).is_err());
-        assert!(other.join("keep").exists());
-        COMPLETED_DIRS.lock().unwrap().remove(&session);
-        std::fs::remove_file(session).unwrap();
-        std::fs::remove_dir_all(other).unwrap();
+        let session = ImportSession::create().unwrap();
+        let path = session.path.clone();
+        let other = ImportSession::create().unwrap();
+        std::fs::write(other.path.join("keep"), "original").unwrap();
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(&other.path, &path).unwrap();
+        assert!(session.discard().is_err());
+        assert!(other.path.join("keep").exists());
+        std::fs::remove_file(path).unwrap();
+        other.discard().unwrap();
     }
 }
