@@ -9,12 +9,14 @@
     <p v-if="planId" class="lib-warning">
       {{ expires ? "授权至 " + reviewTime(expires) + "。" : "" }}
       只发送点击的组，其他组不会自动发送。离开将撤销未发授权。撤销已发出的组会同时停止本批余下请求。已发送的图片无法收回，且可能计费。
+      <span v-if="jobs.some(j => j.plan_id === planId && j.scope === 'with_frames')">若要更改附帧，请在发送前撤销授权，再重新选帧并预演。</span>
     </p>
     <p v-if="!status.jobs.length" class="lib-muted">尚无复评记录。预演、浏览和刷新均不会发起请求。</p>
     <section v-for="job in jobs" :key="job.request_id" class="entry">
       <div class="lib-row">
         <strong>{{ job.plan_id === planId ? "当前批次" : job.plan_id.slice(0,8) }} · 第 {{ job.number }} 组</strong>
         <span :class="color(job.state)">{{ stateLabel(job) }}</span>
+        <span v-if="job.scope" class="lib-muted">{{ job.scope === "with_frames" ? "封面与附帧" : "仅封面" }}</span>
         <span>{{ chargeLabel(job) }} {{ money(job.amount_micro) }}</span>
         <small v-if="job.budget_day" class="lib-muted">{{ job.budget_day }} · {{ status.model }}</small>
         <span v-if="job.input_tokens != null" class="lib-muted">输入 {{ job.input_tokens }} · 输出 {{ job.output_tokens }} token</span>
@@ -28,7 +30,8 @@
       </div>
       <p v-if="job.note" class="lib-warning">{{ job.note }}</p>
       <p v-if="!setupOnly && job.labels?.length" class="lib-muted">
-        <span v-for="item in job.labels" :key="item.label">{{ item.label }} · {{ item.name }}{{ item.local_rank === 1 ? "（本地首选）" : "" }}　</span>
+        <span v-for="item in job.labels" :key="item.label">{{ item.label }} · <template v-if="item.selection_no">组内原第 {{ item.selection_no }} 项 · </template>{{ item.name }}{{ item.local_rank === 1 ? "（本地首选）" : "" }}<span
+          v-for="frame in item.frames" :key="frame.slot"> · 附帧 {{ frame.slot }}（{{ frameTime(frame) }}）</span>　</span>
       </p>
       <template v-if="!setupOnly && ['ranked','cached','abstained'].includes(job.state) && job.result">
         <p v-if="job.result.reason">模型弃权 · {{ abstain[job.result.reason] || "无法判断" }}。保留本地结果。</p>
@@ -37,7 +40,7 @@
             <span v-if="first(job)"> · {{ first(job) === job.result.order[0] ? "与本地首选一致" : "与本地首选不同" }}</span>
           </p>
           <p v-for="item in job.result.evidence" :key="item.id">
-            {{ item.id }} · {{ item.tags.map(tag => tags[tag] || "无法判断").join("、") }}
+            {{ item.id }} · {{ evidenceSource(job, item.id, item.view) }} · {{ item.tags.map(tag => tags[tag] || "无法判断").join("、") }}
           </p>
         </template>
       </template>
@@ -60,7 +63,7 @@
 
 <script setup lang="ts">
 import { computed, reactive } from "vue";
-import { money, micros, reviewTime, type ReviewCharge, type ReviewJob, type ReviewStatus } from "../../lib/review";
+import { frameTime, money, micros, reviewTime, type ReviewCharge, type ReviewJob, type ReviewStatus } from "../../lib/review";
 const props = defineProps<{
   status: ReviewStatus; busy: boolean; setupOnly?: boolean; planId?: string; expires?: number; sending?: string; stopping: Set<string>;
 }>();
@@ -92,6 +95,11 @@ const sent = computed(() => jobs.value.filter(j => ["sending","ranked","abstaine
 const unknown = computed(() => jobs.value.filter(j => j.state === "unknown").length);
 const waiting = computed(() => jobs.value.filter(j => j.state === "reserved").length);
 const first = (job: ReviewJob) => job.labels?.find(i => i.local_rank === 1)?.label;
+function evidenceSource(job: ReviewJob, id: string, view: string) {
+  if (view === "cover") return "封面";
+  const frame = job.labels?.find(item => item.label === id)?.frames?.find(f => "f" + f.slot === view);
+  return frame ? "附帧 " + frame.slot + "（" + frameTime(frame) + "）" : "画面未核对";
+}
 function stateLabel(job: ReviewJob) {
   if (job.state === "unknown" && job.charge_state === "settled") return "未得到结果，费用已核对";
   return states[job.state] || "需核对";

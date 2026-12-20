@@ -1,22 +1,31 @@
-import { keyOf, type Asset, type AssetKey, type Query } from "./catalog";
+import { keyOf, type Asset, type AssetKey, type Member, type Query } from "./catalog";
 import type { CandidateGroup } from "./vision";
 
 // Native input is the only source of credentials. Image URLs are revocable,
 // per-session handles and must never be persisted or used as upload sources.
 export type ReviewMode = "send" | "local_only" | "cache_only";
+export type ReviewScope = "cover_only" | "with_frames";
+export type FrameSlot = 1 | 2;
+export interface FrameChoice { asset_id: string; slot: FrameSlot }
+export interface FrameTime { slot: FrameSlot; pts_100ns: number }
 export type ReviewPilot = "pair" | "four" | "reverse";
 export type ConfigAction = "connect" | "limits" | "enable" | "disable" | "disconnect" | "cleanup" | "clear";
 export interface ReviewGroup {
-  snapshot_id?: string; selected: AssetKey[]; mode: ReviewMode; refresh: boolean;
+  snapshot_id?: string; selected: AssetKey[]; mode: ReviewMode; refresh: boolean; frames: FrameChoice[];
 }
 export interface PreviewInput {
   seq: number; query: Query; profile: "cpu" | "gpu"; groups: ReviewGroup[]; pilot?: ReviewPilot;
 }
-export interface ReviewPicture {
-  label: string; name: string; url: string; width: number; height: number; bytes: number; local_rank?: number;
+export interface ReviewJpeg {
+  url: string; width: number; height: number; bytes: number;
+}
+export interface ReviewPicture extends ReviewJpeg {
+  asset_id?: string; label: string; name: string; selection_no?: number; local_rank?: number;
+  frames: (FrameTime & ReviewJpeg)[];
 }
 export interface PreviewGroup {
   request_id: string; mode: ReviewMode; pictures: ReviewPicture[]; reserve_micro: number;
+  scope: ReviewScope; frame_micro: number;
   note?: string; cached_at?: number | null; refresh: boolean;
 }
 export interface ReviewPlan {
@@ -24,13 +33,14 @@ export interface ReviewPlan {
   reserve_micro: number; calls: number;
 }
 export interface ReviewResult {
-  order?: string[]; evidence?: { id: string; tags: string[] }[]; reason?: string;
+  order?: string[]; evidence?: { id: string; view: "cover" | "f1" | "f2"; tags: string[] }[]; reason?: string;
 }
 export interface ReviewJob {
   plan_id: string; request_id: string; version: number; state: string; number: number;
   amount_micro: number; note?: string; result?: ReviewResult | null;
   charge_state?: string | null; budget_day?: string | null;
-  expires_at?: number; labels?: { label: string; name: string; local_rank?: number }[]; input_tokens?: number; output_tokens?: number;
+  scope?: ReviewScope; expires_at?: number; input_tokens?: number; output_tokens?: number;
+  labels?: { label: string; name: string; selection_no?: number; local_rank?: number; frames?: FrameTime[] }[];
 }
 export interface ReviewCharge {
   plan_id?: string; number?: number; budget_day?: string;
@@ -55,7 +65,8 @@ export interface ReviewStatus {
 // review_advance { plan_id, request_id, version }
 // review_cancel { plan_id, request_id? }
 // review_reconcile { attempt_id, version, amount_micro, reason: "billed" | "not_billed" }
-// review_preview takes PreviewInput and returns ReviewPlan. All times are Unix seconds.
+// review_preview takes PreviewInput and returns ReviewPlan. Deadlines are Unix
+// seconds. Frame PTS are relative 100 ns ticks on the video's timeline.
 // Each write and preview receives a new operation_id; no shared id across actions.
 
 export interface ReviewSource {
@@ -65,13 +76,72 @@ export interface ReviewSource {
 
 export interface ReviewRow {
   group: ReviewGroup; names: string[]; number: number; included: boolean;
+  motion: { asset_id: string; name: string; index: number }[];
+}
+function ext(member: Member) {
+  return (member.ext || member.name.split(".").pop() || "").toLowerCase();
+}
+// This is a UI hint only. The host revalidates roles, verified sources,
+// container structure, orientation and codec support before any preview.
+function motionName(asset: Asset) {
+  if (asset.state !== "complete" || asset.decision === "reject") return;
+  const images = asset.members.filter(m => ["photo", "still", "embedded"].includes(m.role));
+  const clips = asset.members.filter(m => m.role === "motion");
+  if (images.length !== 1) return;
+  const image = images[0];
+  const jpeg = ["jpg", "jpeg"].includes(ext(image));
+  if (jpeg && image.role === "embedded" && !clips.length) return image.name;
+  if (image.role !== "still" || clips.length !== 1) return;
+  const clip = clips[0];
+  if ((jpeg && ["mov", "mp4"].includes(ext(clip))) || (ext(image) === "heic" && ext(clip) === "mov"))
+    return image.name + " + " + clip.name;
+}
+export function reviewablePhoto(asset: Asset) {
+  return asset.state === "complete" && asset.decision !== "reject" &&
+    (!!motionName(asset) || asset.members.some(m => m.role === "photo" && ["jpg", "jpeg", "png"].includes(ext(m))));
 }
 function row(assets: Asset[], number: number, snapshot_id?: string): ReviewRow {
   return {
-    included: true, group: { mode: "send", refresh: false, selected: assets.map(keyOf), snapshot_id },
+    included: true, group: { mode: "send", refresh: false, selected: assets.map(keyOf), snapshot_id, frames: [] },
+    motion: assets.flatMap((a, index) => {
+      const name = motionName(a);
+      return name ? [{ asset_id: a.asset_id, name, index }] : [];
+    }),
     names: assets.map(a => a.members.find(m => ["photo", "still", "embedded"].includes(m.role))?.name
       || a.members[0]?.name || "未命名"), number,
   };
+}
+
+export function frameTime(frame: FrameTime) {
+  return (frame.pts_100ns / 10_000_000).toFixed(3) + " 秒";
+}
+
+// Native labels are independently shuffled on every uncached preview.
+// Check identities and slots, never the display order or the file name.
+export function previewMatches(input: PreviewInput, plan: ReviewPlan) {
+  if (plan.groups.length !== (input.pilot ? 1 : input.groups.length)) return false;
+  return plan.groups.every((g, index) => {
+    const requested = input.groups[index];
+    const count = requested?.selected.length ?? (input.pilot === "pair" ? 2 : 4);
+    const frames = requested?.frames ?? [];
+    if (count < 2 || count > 4 || count !== g.pictures.length ||
+        (g.mode === "send" && requested && requested.mode !== "send") ||
+        g.scope !== (frames.length ? "with_frames" : "cover_only") ||
+        !Number.isSafeInteger(g.frame_micro) || g.frame_micro < 0 || g.frame_micro > g.reserve_micro ||
+        (g.mode === "send" && frames.length > 0) !== (g.frame_micro > 0)) return false;
+    const remaining = new Set(requested?.selected.map(a => a.asset_id));
+    return g.pictures.every((pic, i) => {
+      if (pic.label !== "ABCD"[i] || !Array.isArray(pic.frames)) return false;
+      if (input.pilot) return !pic.frames.length && !pic.asset_id;
+      if (!pic.asset_id || !remaining.delete(pic.asset_id) ||
+          !pic.selection_no || !Number.isSafeInteger(pic.selection_no) ||
+          requested.selected[pic.selection_no - 1]?.asset_id !== pic.asset_id) return false;
+      const slots = frames.filter(f => f.asset_id === pic.asset_id).map(f => f.slot).sort();
+      return pic.frames.length === slots.length && slots.length <= 2 && pic.frames.every((f, j) =>
+        f.slot === slots[j] && Number.isSafeInteger(f.pts_100ns) && f.pts_100ns >= 0 && f.pts_100ns <= 100_000_000 &&
+        (j === 0 || f.pts_100ns > pic.frames[j-1].pts_100ns));
+    });
+  });
 }
 
 export function candidateRows(groups: CandidateGroup[]): ReviewRow[] {

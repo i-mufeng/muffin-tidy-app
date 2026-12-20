@@ -35,7 +35,7 @@ fn digest(input: &[u8]) -> String {
 
 pub(crate) struct Request {
     bytes: Vec<u8>,
-    count: usize,
+    masks: Vec<u8>,
 }
 impl Request {
     pub fn digest(&self) -> String {
@@ -45,24 +45,59 @@ impl Request {
 
 /// Input has already been permuted by the native preview. Caller freezes the
 /// returned byte digest and that exact permutation for the confirmation gate.
-pub(crate) fn build(covers: &[Cover]) -> Result<Request> {
-    let count = covers.len();
-    ensure!((2..=4).contains(&count), "仅支持两到四项静态封面");
-    let mut content = vec![
-        json!({"type":"text","text":format!("本次共 {count} 项，每项一张封面。请完整排序或弃权。")}),
-    ];
-    for (cover, label) in covers.iter().zip(["A", "B", "C", "D"]) {
-        cover.validate()?;
-        content.push(json!({"type":"text","text":format!("{label}.cover")}));
-        let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&cover.jpeg));
-        content.push(json!({"type":"image_url","image_url":{"url":url,"detail":"high"}}));
+#[cfg(test)]
+fn build(covers: &[Cover]) -> Result<Request> {
+    build_views(covers, &vec![0; covers.len()])
+}
+
+pub(crate) const MOTION_CONTRACT: &str = "motion-v1:chronological:slot-mask:enum-v1";
+
+/// The mask belongs to the shuffled asset label, not the original ordering.
+/// Only JPEGs and relative view labels are serialized. No source timestamps.
+pub(crate) fn build_views(images: &[Cover], masks: &[u8]) -> Result<Request> {
+    let count = masks.len();
+    ensure!(
+        (2..=4).contains(&count) && masks.iter().all(|m| *m <= 3),
+        "复评范围无效"
+    );
+    let dynamic = masks.iter().any(|&m| m != 0);
+    let task = if dynamic {
+        TASK.replace("你只比较提供的静态封面。", "按资产比较。每项含一张 cover，可附 f1、f2 中的一张或两张，为同一动态照片的先后瞬间。只比较已展示的时刻，不推断其余视频内容。")
+            .replace("view 只能为 cover", "view 只选该标签实际提供的 cover、f1 或 f2 中最能说明判断的一张")
+    } else {
+        TASK.to_owned()
+    };
+    let intro = if dynamic {
+        format!("本次共 {count} 项，同一字母下的画面同属一项。按字母完整排序或弃权。")
+    } else {
+        format!("本次共 {count} 项，每项一张封面。请完整排序或弃权。")
+    };
+    let mut content = vec![json!({"type":"text","text":intro})];
+    let mut iter = images.iter();
+    for (&mask, label) in masks.iter().zip(["A", "B", "C", "D"]) {
+        for (bit, view) in [(0, "cover"), (1, "f1"), (2, "f2")] {
+            if bit != 0 && (mask & bit) == 0 {
+                continue;
+            }
+            let cover = iter
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("缺少已选择的画面"))?;
+            cover.validate()?;
+            content.push(json!({"type":"text","text":format!("{label}.{view}")}));
+            let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&cover.jpeg));
+            content.push(json!({"type":"image_url","image_url":{"url":url,"detail":"high"}}));
+        }
     }
+    ensure!(iter.next().is_none(), "包含未选择的画面");
     let body = json!({"model":MODEL,"thinking":{"type":"disabled"},"stream":false,
         "max_tokens":768,"response_format":{"type":"json_object"},
-        "messages":[{"role":"system","content":TASK},{"role":"user","content":content}]});
+        "messages":[{"role":"system","content":task},{"role":"user","content":content}]});
     let bytes = serde_json::to_vec(&body)?;
     ensure!(bytes.len() <= MAX_BODY, "复评请求超出预演预算");
-    Ok(Request { bytes, count })
+    Ok(Request {
+        bytes,
+        masks: masks.to_vec(),
+    })
 }
 
 pub(crate) fn check_key(key: &str) -> Result<()> {
@@ -77,7 +112,7 @@ pub(crate) fn check_key(key: &str) -> Result<()> {
 pub(crate) struct Prepared {
     client: blocking::Client,
     request: blocking::Request,
-    count: usize,
+    masks: Vec<u8>,
 }
 pub(crate) fn prepare(req: Request, key: &str) -> Result<Prepared> {
     check_key(key)?;
@@ -110,7 +145,7 @@ pub(crate) fn prepare(req: Request, key: &str) -> Result<Prepared> {
     Ok(Prepared {
         client,
         request,
-        count: req.count,
+        masks: req.masks,
     })
 }
 
@@ -173,7 +208,7 @@ impl Prepared {
         }
         Reply {
             retry_after: retry,
-            ..parse(status, &bytes, self.count)
+            ..parse_views(status, &bytes, &self.masks)
         }
     }
 }
@@ -264,7 +299,7 @@ fn usage(data: &Value) -> Option<Usage> {
     Some(usage)
 }
 
-fn verdict(data: &Value, count: usize) -> Option<Verdict> {
+fn verdict(data: &Value, masks: &[u8]) -> Option<Verdict> {
     if data.get("object").is_some_and(|s| s != "chat.completion")
         || data.get("error").is_some_and(|x| !x.is_null())
     {
@@ -304,13 +339,17 @@ fn verdict(data: &Value, count: usize) -> Option<Verdict> {
     if serde_json::to_value(&result).ok()? != object {
         return None;
     }
-    result.validate(count).ok()?;
+    result.validate_views(masks).ok()?;
     Some(result)
 }
 
 /// Usage is accounted independently even when model metadata or content fails.
 /// Only the allowlisted model and hashed version marker are retained.
 pub(crate) fn parse(status: u16, bytes: &[u8], count: usize) -> Reply {
+    parse_views(status, bytes, &vec![0; count])
+}
+
+fn parse_views(status: u16, bytes: &[u8], masks: &[u8]) -> Reply {
     let mut reply = Reply::empty(http_code(status));
     if bytes.len() > MAX_RESPONSE {
         return reply;
@@ -339,7 +378,7 @@ pub(crate) fn parse(status: u16, bytes: &[u8], count: usize) -> Reply {
     }
     reply.code = "invalid";
     if reply.usage.is_some() {
-        reply.result = verdict(&root, count);
+        reply.result = verdict(&root, masks);
         if reply.result.is_some() {
             reply.code = "ok"
         }
@@ -488,6 +527,52 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn motion_only_sends_selected_views_and_accepts_matching_evidence() -> Result<()> {
+        let images = (0..12)
+            .map(|i| synthetic(i % 4))
+            .collect::<Result<Vec<_>>>()?;
+        let req = build_views(&images, &[3; 4])?;
+        let body: Value = serde_json::from_slice(&req.bytes)?;
+        let parts = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 25);
+        for (n, (pair, img)) in parts[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(&images)
+            .enumerate()
+        {
+            assert_eq!(
+                pair[0]["text"],
+                format!(
+                    "{}.{}",
+                    ["A", "B", "C", "D"][n / 3],
+                    ["cover", "f1", "f2"][n % 3]
+                )
+            );
+            let url = pair[1]["image_url"]["url"].as_str().unwrap();
+            assert_eq!(
+                STANDARD
+                    .decode(url.strip_prefix("data:image/jpeg;base64,").unwrap())?
+                    .as_slice(),
+                img.jpeg.as_ref()
+            );
+        }
+        for mask in [[0, 0], [2, 1], [4, 0]] {
+            assert!(build_views(&images[..3], &mask).is_err());
+        }
+        let part = build_views(&images[..3], &[0, 2])?;
+        let body: Value = serde_json::from_slice(&part.bytes)?;
+        assert_eq!(body["messages"][1]["content"][5]["text"], "B.f2");
+        let answer = serde_json::to_vec(&envelope(&VALID.replacen("cover", "f2", 1)))?;
+        assert!(parse_views(200, &answer, &[0, 2]).result.is_some());
+        for mask in [[2, 0], [0, 1], [0, 0]] {
+            let bad = parse_views(200, &answer, &mask);
+            assert!(bad.result.is_none() && bad.usage.is_some());
+        }
+        Ok(())
+    }
     #[test]
     fn validate_ranking_and_abstention_and_account_even_for_bad_content() {
         let valid = reply(&envelope(VALID));

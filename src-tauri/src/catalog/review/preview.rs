@@ -1,6 +1,8 @@
 use super::*;
+use crate::vision::frames;
 use std::fs::File;
 use tidy_catalog::decisions::Query;
+use tidy_catalog::review::{estimate, Frame};
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
@@ -8,6 +10,8 @@ struct Selection {
     selected: Vec<Revision>,
     mode: Mode,
     refresh: bool,
+    #[serde(default)]
+    frames: Vec<SelectedFrame>,
 }
 #[derive(Clone)]
 struct Original {
@@ -20,10 +24,13 @@ pub(super) struct Item {
     pub frozen: Option<Frozen>,
     files: Vec<Original>,
     pub name: String,
+    video: Option<(usize, bool)>,
+    frames: Vec<Frame>,
+    selection_no: Option<usize>,
     pub local_rank: Option<usize>,
 }
 impl Item {
-    fn resolve(cat: &Catalog, row: &Revision, rank: Option<usize>) -> Result<Self> {
+    fn resolve(cat: &Catalog, row: &Revision, number: usize, rank: Option<usize>) -> Result<Self> {
         let frozen = cat.review_freeze(row)?;
         let owner = cat.asset(&row.asset_id)?;
         let mut files = Vec::new();
@@ -42,12 +49,86 @@ impl Item {
             });
         }
         files.sort_by_key(|x| x.file != frozen.file_id);
+        let video = if frozen.motion_sha.is_some() {
+            let (file, embedded) = motion::review_file(cat, &row.asset_id, row.asset_rev)?;
+            Some((
+                files
+                    .iter()
+                    .position(|m| m.file == file)
+                    .context("未找到视频")?,
+                embedded,
+            ))
+        } else {
+            None
+        };
         Ok(Self {
+            frames: vec![],
+            video,
             frozen: Some(frozen),
             files,
             name,
+            selection_no: Some(number),
             local_rank: rank,
         })
+    }
+}
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct SelectedFrame {
+    asset_id: String,
+    slot: u8,
+}
+
+impl Item {
+    fn pictures(
+        &mut self,
+        idx: usize,
+        selected: &[SelectedFrame],
+        live: &impl Fn() -> bool,
+    ) -> Result<Vec<Cover>> {
+        let Some(main) = self.files.first() else {
+            return Ok(vec![derivative::synthetic(idx)?]);
+        };
+        let mut leases = verify(std::slice::from_ref(self), live)?;
+        let cover = derivative::from_file(&mut leases[0], &main.path, live)
+            .map_err(|_| anyhow::anyhow!("封面方向、格式或色彩无法核验，已留在本机"))?;
+        let mut pictures = vec![cover];
+        let frozen = self.frozen.as_ref().context("缺少冻结版本")?;
+        let slots = selected
+            .iter()
+            .filter(|f| f.asset_id == frozen.revision.asset_id)
+            .map(|f| f.slot)
+            .collect::<Vec<_>>();
+        if slots.is_empty() {
+            return Ok(pictures);
+        }
+        let (pos, embedded) = self.video.context("此项没有可用的实况视频")?;
+        let source_sha = frozen.motion_sha.as_ref().context("缺少视频摘要")?;
+        ensure!(&self.files[pos].sha == source_sha, "视频版本已变化");
+        let segment = motion::review_bytes(&mut leases[pos], embedded, live)?;
+        let decoded = frames::extract(&segment, live)?;
+        for (n, frame) in decoded.into_iter().enumerate() {
+            let slot = (n + 1) as u8;
+            if !slots.contains(&slot) {
+                continue;
+            }
+            ensure!(live(), "预演已停止");
+            let pixel_sha = hex::encode(Sha256::digest(frame.pixels.as_raw()));
+            let jpeg = derivative::encode(&frame.pixels)?;
+            self.frames.push(Frame {
+                asset_index: idx,
+                slot,
+                pts_100ns: frame.pts_100ns,
+                rotation: frame.rotation,
+                decoder: frames::DECODER.to_owned(),
+                source_sha: source_sha.clone(),
+                pixel_sha,
+                jpeg_sha: jpeg.sha.clone(),
+            });
+            pictures.push(jpeg);
+        }
+        ensure!(self.frames.len() == slots.len(), "选择的帧无法提取");
+        Ok(pictures)
     }
 }
 // Leases survive the final short handoff, never the network wait.
@@ -97,31 +178,54 @@ pub(super) struct Slot {
 }
 impl Slot {
     pub fn labels(&self) -> Vec<Value> {
-        self.items.iter().enumerate().map(|(i,item)|json!({"label":LABELS[i],"name":item.name,"local_rank":item.local_rank})).collect()
+        self.items.iter().enumerate().map(|(i,item)|{
+            let frames=item.frames.iter().map(|f|json!({"slot":f.slot,"pts_100ns":f.pts_100ns})).collect::<Vec<_>>();
+            json!({"label":LABELS[i],"name":item.name,"selection_no":item.selection_no,"local_rank":item.local_rank,
+                "asset_id":item.frozen.as_ref().map(|f|&f.revision.asset_id),"frames":frames})
+        }).collect()
     }
     pub fn release(&mut self) {
         self.covers.clear();
         self.tokens.clear();
         self.cached = None;
     }
-    fn present(&self, request: &Request) -> Value {
+    fn present(&self, request: &Request) -> Result<Value> {
         let mut pictures = self.labels();
-        for ((pic, img), token) in pictures.iter_mut().zip(&self.covers).zip(&self.tokens) {
+        let mut images = self.covers.iter().zip(&self.tokens);
+        let mut add = |pic: &mut Value| -> Result<()> {
+            let (img, token) = images.next().context("预演图片不完整")?;
             pic["url"] = json!(format!("http://mtidy-review.localhost/{token}"));
             pic["width"] = json!(img.width);
             pic["height"] = json!(img.height);
             pic["bytes"] = json!(img.jpeg.len());
+            Ok(())
+        };
+        for pic in &mut pictures {
+            add(pic)?;
+            for frame in pic["frames"].as_array_mut().context("预演帧不完整")? {
+                add(frame)?;
+            }
         }
-        json!({"request_id":request.request_id,"mode":request.group.mode,"pictures":pictures,"reserve_micro":request.reserved_micros,
-            "note":self.note,"cached_at":self.cached.as_ref().map(|c|c.received),"refresh":request.group.refresh})
+        ensure!(images.next().is_none(), "预演包含未选择的图片");
+        let extra = if request.group.mode == Mode::Send {
+            request.reserved_micros - estimate(pictures.len())?
+        } else {
+            0
+        };
+        Ok(
+            json!({"request_id":request.request_id,"mode":request.group.mode,"pictures":pictures,"reserve_micro":request.reserved_micros,
+            "frame_micro":extra,"scope":if request.group.frames.is_empty(){"cover_only"}else{"with_frames"},
+            "note":self.note,"cached_at":self.cached.as_ref().map(|c|c.received),"refresh":request.group.refresh}),
+        )
     }
 }
 
 struct Ready {
     selected: Selection,
     items: Vec<Item>,
-    covers: Vec<Cover>,
+    covers: Vec<Vec<Cover>>,
     key: String,
+    pair_key: String,
 }
 
 fn pilot_items(kind: &str, trial: &Trial) -> Result<Vec<Item>> {
@@ -134,8 +238,11 @@ fn pilot_items(kind: &str, trial: &Trial) -> Result<Vec<Item>> {
     Ok((0..count)
         .map(|i| Item {
             frozen: None,
+            video: None,
+            frames: vec![],
             files: vec![],
             name: format!("合成样本 {}", i + 1),
+            selection_no: None,
             local_rank: None,
         })
         .collect())
@@ -189,10 +296,12 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                     selected: vec![],
                     mode: Mode::Send,
                     refresh: true,
+                    frames: vec![],
                 },
                 items,
                 covers: vec![],
                 key: String::new(),
+                pair_key: String::new(),
             });
         } else {
             ensure!((1..=8).contains(&groups.len()), "每次预演一至八组");
@@ -208,6 +317,14 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                         && (!group.refresh || group.mode == Mode::Send),
                     "每组需两到四张静态封面"
                 );
+                let mut unique = HashSet::new();
+                ensure!(
+                    group.frames.len() <= 8
+                        && group.frames.iter().all(|f| matches!(f.slot, 1 | 2)
+                            && group.selected.iter().any(|r| r.asset_id == f.asset_id)
+                            && unique.insert((&f.asset_id, f.slot))),
+                    "附帧范围不符或重复"
+                );
                 let mut items = vec![];
                 for (i, r) in group.selected.iter().enumerate() {
                     ensure!(
@@ -215,7 +332,7 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                         "仅允许当前筛选中不重复的成员"
                     );
                     items.push(
-                        Item::resolve(c, r, group.snapshot_id.as_ref().map(|_| i + 1))
+                        Item::resolve(c, r, i + 1, group.snapshot_id.as_ref().map(|_| i + 1))
                             .with_context(|| format!("第 {} 组无法预演", index + 1))?,
                     );
                 }
@@ -230,6 +347,7 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                     items,
                     covers: vec![],
                     key: String::new(),
+                    pair_key: String::new(),
                 });
             }
         }
@@ -237,40 +355,78 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
     })?;
     let mut bytes = 0;
     for (index, group) in prepared.iter_mut().enumerate() {
-        for (i, item) in group.items.iter().enumerate() {
+        let mut keys = vec![];
+        for (i, item) in group.items.iter_mut().enumerate() {
             ensure!(live(), "复评已撤销");
             let _permit = ImagePermit::background();
-            let cover = if let Some(main) = item.files.first() {
-                let _held = verify(std::slice::from_ref(item), &live)?;
-                derivative::derive(&main.path, &main.sha, &live)
-                    .map_err(|_| anyhow::anyhow!("第 {} 组未通过静态 JPEG / PNG 校验", index + 1))?
-            } else {
-                derivative::synthetic(i)?
-            };
-            bytes += cover.jpeg.len();
-            ensure!(bytes <= 48 * 1024 * 1024, "预演超过限制");
-            cover.validate()?;
-            group.covers.push(cover);
+            let pictures = item
+                .pictures(i, &group.selected.frames, &live)
+                .map_err(|e| {
+                    if let Some(detail) = frames::reason(&e) {
+                        return anyhow::anyhow!(
+                            "第 {} 组，{}。请重新选择或预演纯封面",
+                            index + 1,
+                            detail
+                        );
+                    }
+                    let reason = e.to_string();
+                    let note = if reason.contains("封面方向") {
+                        "封面格式、方向或颜色未通过校验"
+                    } else if !group.selected.frames.is_empty() {
+                        "实况取帧未通过校验，请核对视频、时长和系统解码器，或重新预演纯封面"
+                    } else {
+                        "原件或配对信息无法核验"
+                    };
+                    anyhow::anyhow!("第 {} 组，{}", index + 1, note)
+                })?;
+            for pic in &pictures {
+                bytes += pic.jpeg.len();
+                ensure!(bytes <= 48 * 1024 * 1024, "预演超过限制，请减少组数");
+                pic.validate()?;
+            }
+            let v = &pictures[0];
+            keys.push((
+                item.frozen.clone(),
+                v.sha.clone(),
+                v.width,
+                v.height,
+                "cover",
+            ));
+            group.covers.push(pictures);
         }
-        let keys = group
-            .items
-            .iter()
-            .zip(&group.covers)
-            .map(|(i, v)| (&i.frozen, &v.sha, v.width, v.height, "cover"))
-            .collect::<Vec<_>>();
-        group.key = digest(&("static-set-v1", &namespace, &pilot, keys))?;
+        group.pair_key = digest(&("static-set-v1", &namespace, &pilot, &keys))?;
+        group.key = if group.selected.frames.is_empty() {
+            group.pair_key.clone()
+        } else {
+            let details = group
+                .items
+                .iter()
+                .flat_map(|x| &x.frames)
+                .collect::<Vec<_>>();
+            ensure!(
+                details.len() == group.selected.frames.len(),
+                "存在未识别的附帧"
+            );
+            digest(&(deepseek::MOTION_CONTRACT, &namespace, keys, details))?
+        };
     }
     // Cache lookup is local and bounded. No image is ever sent by preview.
     let records = with_session(req, |s| {
         let store = Store::open(&s.catalog)?;
         prepared
             .iter()
-            .map(|p| store.record(&s.catalog, &p.key, now()))
+            .map(|p| {
+                Ok((
+                    store.record(&s.catalog, &p.key, now())?,
+                    s.review.paired_orders.get(&p.pair_key).cloned(),
+                ))
+            })
             .collect::<Result<Vec<_>>>()
     })?;
     let mut slots = vec![];
     let mut specs = vec![];
-    for (p, cached) in prepared.into_iter().zip(records) {
+    let mut pairings = vec![];
+    for (p, (cached, paired)) in prepared.into_iter().zip(records) {
         ensure!(live(), "复评已撤销");
         let mut mode = p.selected.mode;
         let refresh = p.selected.refresh;
@@ -279,6 +435,8 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
             trial.order.iter().copied().rev().collect()
         } else if let Some(row) = cached.as_ref().filter(|_| !refresh) {
             row.mapping.clone()
+        } else if let Some(order) = paired.filter(|_| !refresh) {
+            order
         } else {
             permutation(n)
         };
@@ -289,16 +447,29 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
         if pilot.is_none() && refresh && cached.as_ref().is_some_and(|r| r.mapping == order) {
             order.reverse()
         }
-        let items = order
-            .iter()
-            .map(|&i| p.items[i].clone())
-            .collect::<Vec<_>>();
-        let covers = order
-            .iter()
-            .map(|&i| p.covers[i].clone())
-            .collect::<Vec<_>>();
-        let request_key = deepseek::build(&covers)?.digest();
-        let cached = cached.filter(|c| c.mapping == order && c.request == request_key && !refresh);
+        if pilot.is_none() && p.items.iter().any(|i| i.video.is_some()) {
+            pairings.push((p.pair_key, order.clone()));
+        }
+        let mut items = Vec::with_capacity(n);
+        let mut frames = vec![];
+        let mut covers = vec![];
+        let mut jpeg_sha = vec![];
+        let mut masks = vec![0u8; n];
+        for (label, &i) in order.iter().enumerate() {
+            let mut item = p.items[i].clone();
+            jpeg_sha.push(p.covers[i][0].sha.clone());
+            covers.extend(p.covers[i].iter().cloned());
+            for frame in &mut item.frames {
+                frame.asset_index = label;
+                masks[label] |= 1 << (frame.slot - 1);
+                frames.push(frame.clone());
+            }
+            items.push(item);
+        }
+        let request_key = deepseek::build_views(&covers, &masks)?.digest();
+        let cached = cached.filter(|c| {
+            c.mapping == order && c.masks == masks && c.request == request_key && !refresh
+        });
         let mut note = None;
         if mode == Mode::CacheOnly && cached.is_none() {
             mode = Mode::LocalOnly;
@@ -317,7 +488,8 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
         };
         specs.push(Group {
             members: items.iter().filter_map(|x| x.frozen.clone()).collect(),
-            jpeg_sha: covers.iter().map(|x| x.sha.clone()).collect(),
+            jpeg_sha,
+            frames,
             set_key: p.key,
             request_key,
             mode,
@@ -326,8 +498,8 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
         });
         slots.push(Slot {
             items,
+            tokens: (0..covers.len()).map(|_| id()).collect(),
             covers,
-            tokens: (0..n).map(|_| id()).collect(),
             mapping: order,
             cached,
             note,
@@ -352,7 +524,7 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
             .iter()
             .zip(&plan.requests)
             .map(|(s, r)| s.present(r))
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let response = json!({"plan_id":plan.plan_id,"digest":plan.digest,"expires_at":plan.expires_at,"model":deepseek::MODEL,
             "reserve_micro":plan.total_micros,"groups":display,"calls":plan.requests.iter().filter(|r|r.group.mode==Mode::Send).count()});
         {
@@ -360,6 +532,12 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
             flags.check("")?;
             flags.plan = plan.plan_id.clone();
         }
+        // A paired cover vs. motion comparison must not change label order.
+        // Old observations keep their original cache mapping, even after reload.
+        if s.review.paired_orders.len() + pairings.len() > 4096 {
+            s.review.paired_orders.clear();
+        }
+        s.review.paired_orders.extend(pairings);
         s.review.page = Some(Page {
             expires: plan.expires_at,
             plan: Arc::new(plan),

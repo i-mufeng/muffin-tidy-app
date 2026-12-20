@@ -32,6 +32,8 @@
               <option v-for="(title,id) in splits" :key="id" :value="id">{{ title }}</option>
             </select>
           </label>
+          <label><input v-model="motion" type="checkbox" :disabled="lib.busy || split === 'train'">动态盲评（封面及两个瞬间）</label>
+          <small v-if="motion" class="lib-muted">每组至少两项完整动态照片，逐项查看封面和约 25%、75% 的两个瞬间。只封存动态偏好，不会用于静态训练或发送图片。</small>
           <p class="lib-warning">同源事件共用一个用途，冻结后不能转用，撤回也不会释放。训练每组仅两张。开发集可看报告，测试集只封存。</p>
           <div><button class="lib-primary" :disabled="lib.busy || !total || invalid"
             @click="freeze">冻结范围并开始</button></div>
@@ -47,10 +49,10 @@
         <p v-if="!trials.length" class="lib-muted">尚无试验</p>
         <section v-for="t in trials" :key="t.trial_id" class="lib-stack lib-box">
           <div class="lib-row">
-            <strong>{{ splits[t.split] }} · {{ states[t.state] }}</strong>
+            <strong>{{ t.motion ? "动态盲评 · " : "" }}{{ splits[t.split] }} · {{ states[t.state] }}</strong>
             <span>{{ t.trial_id.slice(0, 8) }} · {{ new Set(t.groups.map(g => g.event_id)).size }} 事件 · {{ t.groups.length }} 组</span>
             <button v-if="t.state === 'open'" :disabled="lib.busy" @click="resume(t)">继续盲评</button>
-            <button v-if="t.split === 'dev' && ['sealed','consumed'].includes(t.state)" :disabled="lib.busy"
+            <button v-if="!t.motion && t.split === 'dev' && ['sealed','consumed'].includes(t.state)" :disabled="lib.busy"
               @click="report(t)">{{ t.state === "sealed" ? "计算并冻结报告" : "查看冻结报告" }}</button>
             <button v-if="t.state !== 'withdrawn'" :disabled="lib.busy" class="lib-tail" @click="confirming = t.trial_id">撤回试验…</button>
           </div>
@@ -59,14 +61,15 @@
             <button v-for="(g, i) in t.groups" :key="g.group_id" :disabled="lib.busy"
               @click="begin(t, g)">第 {{ i + 1 }} 组 · {{ g.status === "pending" ? "待标注" : "更正" }}</button>
           </div>
-          <p v-if="t.state === 'sealed' && t.split === 'dev'" class="lib-muted">生成报告时在本机分析全部组员。报告生成后不能更正，请先确认标注。</p>
+          <p v-if="t.motion && t.state === 'sealed'" class="lib-muted">动态偏好已单独封存，不参与封面训练或评分。</p>
+          <p v-else-if="t.state === 'sealed' && t.split === 'dev'" class="lib-muted">生成报告时在本机分析全部组员。报告生成后不能更正，请先确认标注。</p>
           <p v-if="t.state === 'invalid'" class="lib-warning">事件或版本发生变化，此试验已失效。</p>
           <div v-if="confirming === t.trial_id" class="lib-row lib-warning">
             将废弃整次试验及其偏好，保留事件隔离记录。
             <button :disabled="lib.busy" @click="confirming = ''">取消</button>
             <button :disabled="lib.busy" @click="submit(t, 'withdraw')">确认撤回</button>
           </div>
-          <SemanticComparison v-if="t.split === 'dev' && t.state === 'consumed'" :trial="t" v-model:comparing="comparing"
+          <SemanticComparison v-if="!t.motion && t.split === 'dev' && t.state === 'consumed'" :trial="t" v-model:comparing="comparing"
             @refresh="lib.run('刷新试验', refresh)" />
           <TrialReport v-if="t.state === 'consumed' && metrics?.id === t.trial_id" :data="metrics.data" />
         </section>
@@ -74,17 +77,24 @@
 
       <template v-else-if="group">
         <p>{{ splits[active.split] }} · 第 {{ active.groups.findIndex(g => g.group_id === group?.group_id) + 1 }} / {{ active.groups.length }} 组 · 全部 {{ group.members.length }} 项</p>
+        <p v-if="active.motion" class="lib-muted">动态盲评 · 按封面、较早和较晚瞬间的顺序展示。请综合判断每项。</p>
         <p v-if="group.blocked" class="lib-warning">有成员无法比较或仅凭封面不能区分，保留真实组并跳过。</p>
         <div v-else-if="failed" class="lib-row lib-warning">未能显示所有原片。不能提交首选或「无合格项」。
           <button :disabled="lib.busy" @click="begin(active, group)">重试全组</button>
         </div>
-        <p v-else-if="!ready" role="status">正在载入完整组 {{ loaded }} / {{ group.members.length }}</p>
+        <p v-else-if="!pageReady" role="status">正在载入当前页 {{ loaded }} / {{ expected }}</p>
+        <p v-else-if="!ready" role="status">查看全组所有画面后可提交首选。</p>
         <p v-else class="lib-muted">选出一张首选{{ active.split === "train" ? "。" : "，首选自动计入可接受。可另外勾选多张可接受、必留。" }}</p>
+        <div v-if="active.motion && !group.blocked && pages > 1" class="lib-row">
+          <button :disabled="lib.busy || !pageReady || !offset" @click="showPage(active, group, offset - PAGE)">上页画面</button>
+          <span>第 {{ offset / PAGE + 1 }} / {{ pages }} 页 · 已查看 {{ viewed.size }} 页</span>
+          <button :disabled="lib.busy || !pageReady || offset + PAGE >= group.members.length" @click="showPage(active, group, offset + PAGE)">下页画面</button>
+        </div>
         <div v-if="!group.blocked" class="tiles" :key="generation">
-          <article v-for="(r,i) in group.members" :key="r.asset_id" class="lib-box lib-stack">
-            <div class="frame"><img v-if="images[i]" :src="images[i]" :alt="'照片 ' + (i+1)"
-              @load="shown" @error="failed = true"></div>
-            <label><input v-model="first" type="radio" name="winner" :value="r.asset_id" :disabled="!ready || lib.busy">照片 {{ i+1 }} · 首选</label>
+          <article v-for="(r,i) in currentMembers" :key="r.asset_id" class="lib-box lib-stack">
+            <div v-for="(src,j) in images[i]" :key="j" class="frame"><img :src="src" :alt="'照片 ' + (offset+i+1) + (j ? ' 瞬间 ' + j : ' 封面')"
+              :data-gen="generation" @load="shown" @error="broken"></div>
+            <label><input v-model="first" type="radio" name="winner" :value="r.asset_id" :disabled="!ready || lib.busy">照片 {{ offset+i+1 }} · 首选</label>
             <div v-if="active.split !== 'train'" class="lib-row">
               <label><input type="checkbox" :checked="first === r.asset_id || acceptable.has(r.asset_id)"
                 :disabled="!ready || lib.busy || first === r.asset_id" @change="toggle(r.asset_id)">可接受</label>
@@ -106,7 +116,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { useCatalogStore } from "../../stores/catalog";
 import { keyOf } from "../../lib/catalog";
 import type { Metrics, Split, Trial, TrialGroup } from "../../lib/vision";
@@ -116,6 +126,8 @@ import TrialReport from "./TrialReport.vue";
 
 const lib = useCatalogStore();
 const split = ref<Split>("dev");
+const motion = ref(false);
+watch(split, value => { if (value === "train") motion.value = false; });
 const splits = { dev: "开发集", train: "训练对", test: "留出测试" };
 const states = { open: "标注中", sealed: "已封存", consumed: "已生成报告", withdrawn: "已撤回", invalid: "已失效" };
 const trials = shallowRef<Trial[]>([]);
@@ -131,10 +143,20 @@ const first = ref("");
 const acceptable = ref(new Set<string>());
 const required = ref<string[]>([]);
 const generation = ref(0);
-const images = ref<string[]>([]);
+const images = ref<string[][]>([]);
+const PAGE = 8;
+const offset = ref(0);
+const viewed = ref(new Set<number>());
+const pages = computed(() => active.value?.motion ? Math.ceil((group.value?.members.length ?? 0) / PAGE) : 1);
+const currentMembers = computed(() => {
+  const all = group.value?.members ?? [];
+  return active.value?.motion ? all.slice(offset.value, offset.value + PAGE) : all;
+});
+const expected = computed(() => currentMembers.value.length * (active.value?.motion ? 3 : 1));
 const failed = ref(false);
 const loaded = ref(0);
-const ready = computed(() => !!group.value && !group.value.blocked && !failed.value && loaded.value === group.value.members.length);
+const ready = computed(() => pageReady.value && viewed.value.size === pages.value);
+const pageReady = computed(() => !!group.value && !group.value.blocked && !failed.value && loaded.value === expected.value);
 let start = 0;
 
 function add() {
@@ -159,26 +181,44 @@ function back() {
   images.value = [];
   reset();
 }
-function shown() {
-  loaded.value++;
-  if (ready.value) start = performance.now();
+function currentImage(event: Event) {
+  return Number((event.target as HTMLImageElement).dataset.gen) === generation.value;
 }
-async function begin(t: Trial, g: TrialGroup) {
+function broken(event: Event) {
+  if (currentImage(event)) failed.value = true;
+}
+function shown(event: Event) {
+  if (!currentImage(event)) return;
+  loaded.value++;
+  if (pageReady.value) viewed.value.add(offset.value);
+  if (ready.value && !start) start = performance.now();
+}
+function begin(t: Trial, g: TrialGroup) {
   back();
-  const ticket = generation.value;
   active.value = t;
   group.value = g;
+  viewed.value.clear();
+  start = 0;
+  return showPage(t, g, 0);
+}
+async function showPage(t: Trial, g: TrialGroup, at: number) {
+  const ticket = ++generation.value;
+  images.value = [];
+  offset.value = at;
   confirming.value = "";
   loaded.value = 0;
   failed.value = false;
   if (g.blocked) return;
-  for (const r of g.members) {
+  for (const r of currentMembers.value) {
     try {
-      const src = await lib.call<string>("analysis_crop", {
+      const src = await lib.call<string | string[]>("analysis_crop", {
+        ...(t.motion ? { motion: true, member: r } : {}),
         ...r, trial_id: t.trial_id, group_id: g.group_id, x: 0.5, y: 0.5, zoom: 1,
       });
       if (ticket !== generation.value) return;
-      images.value.push(src);
+      const views = Array.isArray(src) ? src : [src];
+      if (views.length !== (t.motion ? 3 : 1)) throw new Error("预览不完整");
+      images.value.push(views);
     } catch {
       if (ticket === generation.value) failed.value = true;
       return;
@@ -200,7 +240,7 @@ function reload() {
 }
 function freeze() {
   return lib.run("冻结完整组与事件用途", async () => {
-    const t = await lib.call<Trial>("trial_open", { operation_id: crypto.randomUUID(),
+    const t = await lib.call<Trial>("trial_open", { motion: motion.value, operation_id: crypto.randomUUID(),
       plan: { seq: lib.page?.seq, split: split.value, groups: lib.blindDraft.map(g => g.members.map(keyOf)),
         events: lib.blindDraft.map(g => g.event) } });
     lib.blindDraft = [];

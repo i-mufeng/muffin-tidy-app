@@ -5,6 +5,8 @@ pub(crate) mod cache;
 pub(crate) mod deepseek;
 pub(crate) mod derivative;
 pub(crate) mod encoder;
+pub(crate) mod frames;
+pub(crate) mod heic;
 pub(crate) mod pixels;
 #[cfg(test)]
 mod reference_tests;

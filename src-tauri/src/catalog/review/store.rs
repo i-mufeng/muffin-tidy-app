@@ -11,6 +11,7 @@ pub(super) struct Record {
     pub set: String,
     pub request: String,
     pub mapping: Vec<usize>,
+    pub masks: Vec<u8>,
     pub verdict: Verdict,
     pub received: i64,
     pub model: String,
@@ -23,7 +24,8 @@ impl Record {
     pub fn valid(&self, cat: &Catalog, at: i64) -> Result<bool> {
         if self.received > at
             || self.received <= at - WEEK
-            || self.verdict.validate(self.mapping.len()).is_err()
+            || self.masks.len() != self.mapping.len()
+            || self.verdict.validate_views(&self.masks).is_err()
             || self
                 .mapping
                 .iter()

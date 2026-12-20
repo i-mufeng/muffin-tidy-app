@@ -1,18 +1,19 @@
 <template>
   <div ref="sheet" class="lib-sheet lib-stack review-sheet">
     <header class="lib-row">
-      <h1>DeepSeek 静态复评</h1>
+      <h1>DeepSeek 视觉复评</h1>
       <button class="lib-tail" @click="leave">{{setupOnly ? "返回浏览照片" : "返回相似与评分"}}</button>
     </header>
     <p v-if="setupOnly" class="lib-muted">在这里连接账号并用合成图核对接口，不显示个人照片或排序。准备好后可在「相似与评分」中选择候选。</p>
-    <p v-else class="lib-muted">只比较每组里展示的封面，不发原件、视频、音轨或文件名。结果仅作建议，不会自动精选、删除、发布或训练。离开此页会撤销未发送的授权。</p>
+    <p v-else class="lib-muted">默认只比较封面，可另选动态照片中的瞬间。只发送预演确认的 JPEG，不发原件、视频、音轨或文件名。结果仅作建议，不会自动精选、删除、发布或训练。离开此页会撤销未发送的授权。</p>
     <p v-if="error" role="alert" class="lib-warning">{{ error }}</p>
     <p v-if="task" role="status" class="lib-muted">
-      {{ task === "review_advance" ? "正在处理当前组，其他请求仍待手动发送。" : task === "review_preview" ? "正在本机准备送审封面…" : "正在核对本机状态…" }}
+      {{ task === "review_advance" ? "正在处理当前组，其他请求仍待手动发送。" : task === "review_preview" ? "正在本机准备送审图片…" : "正在核对本机状态…" }}
+      <button v-if="task === 'review_preview'" @click="abandon">停止预演</button>
     </p>
     <template v-if="status">
       <ReviewPreview v-if="plan" :key="plan.plan_id" :plan="plan" :status="status" :pilot="pilot"
-        :busy="busy" @cancel="abandon" @confirm="confirm" />
+        :busy="busy" @cancel="abandon" @confirm="confirm" @remove-frame="removeFrame" />
       <template v-else-if="!active">
         <ReviewSettings :status="status" :busy="busy" @configure="configure" />
         <ReviewPilot :key="status.revision" :status="status" :busy="busy" @preview="test => preview([], test)" @verify="verify" />
@@ -39,7 +40,7 @@
           <p v-if="stale" class="lib-warning">图库已更新，请返回并重新核对勾选和分组。</p>
           <p v-if="manual" class="lib-muted">按勾选顺序每 2–4 张一组，包含未入围的勾选项。各组独立比较，不改变图库分组。</p>
           <p v-else class="lib-muted">每组取已入围的 2–4 张。{{ source.groups.length - rows.length }} 个组缺少可比较的候选，留在本机。</p>
-          <small class="lib-muted">已排除、缺件、剔除、单独 RAW 或视频等不可外发，静态封面限 JPEG 和非动画 PNG。预演会再次核对。</small>
+          <small class="lib-muted">静图支持 JPEG 和非动画 PNG。HEIC 仅试验性支持配对 MOV，方向或色彩无法核验时留在本机。已排除、缺件、剔除、单独 RAW 或视频等不可外发。</small>
           <p v-if="!status.can_send" class="lib-warning">个人照片发送尚未开放，请先核对凭据、开关、预算和试点账单。可先在本机预演。</p>
           <template v-if="rows.length">
             <div class="lib-row">
@@ -47,6 +48,15 @@
               <button :disabled="busy" @click="applyMode('cache_only')">本批仅用缓存</button>
               <button :disabled="busy" @click="applyMode('local_only')">本批留在本机</button>
             </div>
+            <section v-if="visible.some(row => row.motion.length)" class="frame-guide">
+              <div class="lib-row">
+                <strong>动态附帧 · 试验性</strong>
+                <span>本批已选 {{ frameCount }} 帧</span>
+                <button v-if="frameCount" class="lib-tail" :disabled="busy" @click="coversOnly">本批改为仅封面</button>
+              </div>
+              <p class="lib-muted">每项可勾选视频约 25% 和 75% 处的画面。实际时间、画面和额外费用在预演中核对。同封面不同视频时，请分别勾选附帧。</p>
+              <p v-if="error && frameCount" class="lib-warning">预演未完成。可取消有关附帧后重新预演，或将无法处理的组移出本批。</p>
+            </section>
             <div v-for="r in visible" :key="r.number" class="lib-row member-list">
               <label><input v-model="r.included" type="checkbox" :disabled="busy">第 {{ r.number }} 组加入本批</label>
               <div class="names">{{ r.names.join(" · ") }}</div>
@@ -55,6 +65,14 @@
                 <option v-for="(text, id) in modes" :key="id" :value="id">{{ text }}</option>
               </select>
               <label><input v-model="r.group.refresh" :disabled="busy || !r.included || r.group.mode !== 'send'" type="checkbox">强制刷新</label>
+              <div v-for="item in r.motion" :key="item.asset_id" class="lib-row frame-choice">
+                <span class="names">{{ item.index + 1 }} · {{ item.name }}</span>
+                <label v-for="slot in frameSlots" :key="slot">
+                  <input v-model="r.group.frames" type="checkbox" :value="{ asset_id: item.asset_id, slot }"
+                    :aria-label="`第 ${r.number} 组第 ${item.index+1} 项 ${item.name} 附帧 ${slot}`"
+                    :disabled="busy || !r.included || stale">附帧 {{ slot }}（约 {{ slot === 1 ? 25 : 75 }}%）
+                </label>
+              </div>
             </div>
             <p v-if="included.some(r => r.group.refresh)" class="lib-warning">强制刷新将跳过已有结果，可能重复计费。</p>
             <div class="lib-row">
@@ -78,7 +96,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import { filters } from "../../lib/catalog";
-import { candidateRows, manualRows, modes, type ReviewMode, type ReviewRow, type ReviewSource } from "../../lib/review";
+import { candidateRows, manualRows, modes, type FrameChoice, type ReviewMode, type ReviewRow, type ReviewSource } from "../../lib/review";
 import { useReviewSession } from "../../lib/reviewSession";
 import ReviewSettings from "./ReviewSettings.vue";
 import ReviewPreview from "./ReviewPreview.vue";
@@ -99,6 +117,18 @@ const index = ref(0);
 const allow = ref(false);
 const visible = computed(() => rows.value.slice(index.value * 8, index.value * 8 + 8));
 const included = computed(() => visible.value.filter(row => row.included));
+const frameSlots = [1, 2] as const;
+const frameCount = computed(() => included.value.reduce((n, r) => n + r.group.frames.length, 0));
+function coversOnly() {
+  for (const row of visible.value) row.group.frames = [];
+}
+function removeFrame(choice: FrameChoice) {
+  if (busy.value || !plan.value) return;
+  abandon();
+  for (const r of included.value) {
+    r.group.frames = r.group.frames.filter(f => f.asset_id !== choice.asset_id || f.slot !== choice.slot);
+  }
+}
 function setMode(row: ReviewRow, mode: ReviewMode) {
   row.group.mode = mode;
   if (mode !== "send") row.group.refresh = false;
@@ -118,6 +148,10 @@ function leave() {
 <style scoped>
 .review-sheet { max-width: 1100px; width: calc(100% - 32px); }
 .member-list { border-top: var(--line); padding-top: 12px; }
+.frame-guide, .frame-choice { padding: 10px 12px; border-radius: 8px; background: var(--bg-card); }
+.frame-choice { flex: 1 0 100%; }
+.frame-choice label { white-space: nowrap; }
+.frame-guide p { margin-top: 4px; }
 .names { flex: 1 1 290px; }
 @media (max-width:640px) {
   .review-sheet { width: calc(100% - 16px); }

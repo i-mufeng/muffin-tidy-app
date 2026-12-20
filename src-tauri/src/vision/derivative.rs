@@ -1,5 +1,5 @@
 //! A review cover is a new baseline JPEG. Never encode from the OS thumbnail
-//! cache, a reopened pathname, a video frame or an unverified staging file.
+//! cache, a reopened pathname or an unverified staging file.
 use super::{pixels::srgb, verified_live};
 use anyhow::{ensure, Context, Result};
 use image::{
@@ -57,20 +57,28 @@ pub(crate) fn verify(path: &Path, sha: &str, live: &impl Fn() -> bool) -> Result
         .map_err(|_| anyhow::anyhow!("原件不可用、已变化或已停止预演"))
 }
 
-pub(crate) fn derive(path: &Path, sha: &str, live: &impl Fn() -> bool) -> Result<Cover> {
+#[cfg(test)]
+fn derive(path: &Path, sha: &str, live: &impl Fn() -> bool) -> Result<Cover> {
     let mut input = verify(path, sha, live)?;
+    from_file(&mut input, path, live)
+}
+pub(crate) fn from_file(input: &mut File, path: &Path, live: &impl Fn() -> bool) -> Result<Cover> {
     input.rewind()?;
     ensure!(live(), "已停止预演");
     let mut bytes = Vec::new();
-    (&mut input).take(MAX_STATIC + 1).read_to_end(&mut bytes)?;
+    input.take(MAX_STATIC + 1).read_to_end(&mut bytes)?;
     ensure!(live(), "已停止预演");
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let rgb = decode(&bytes, &ext)
-        .map_err(|_| anyhow::anyhow!("只支持格式、尺寸及色彩可核验的 JPEG 与非动画 PNG"))?;
+    let rgb = if ext == "heic" {
+        ensure!(bytes.len() as u64 <= MAX_STATIC, "HEIC 文件超限");
+        super::heic::decode(&bytes)?
+    } else {
+        decode(&bytes, &ext)?
+    };
     ensure!(live(), "已停止预演");
     let cover = encode(&rgb)?;
     ensure!(live(), "已停止预演");
@@ -277,7 +285,7 @@ fn inspect_jpeg(data: &[u8], product: bool) -> Result<JpegInfo> {
     anyhow::bail!("JPEG 缺少结束标记")
 }
 
-fn encode(rgb: &RgbImage) -> Result<Cover> {
+pub(crate) fn encode(rgb: &RgbImage) -> Result<Cover> {
     let mut prev = 0;
     for bound in [1280, 1024, 800] {
         let long = rgb.width().max(rgb.height());

@@ -1,19 +1,19 @@
 # Muffin Tidy 智能选片技术设计
 
-2026-12-20 · 评审定稿 · [P10 已实现，实网未验证](../testing/2026-12-20-p10-review.md) · [P9 已实现](../testing/2026-12-20-p9-offline.md) · [P8 已实现](../testing/2026-12-20-p8-offline.md) · [分阶段实施计划](2026-12-20-ai-culling-plan.md) · [现有本地分析](2026-12-20-local-analysis-inbox.md) · [影像库主设计](2026-12-19-photo-library-design.md#review)
+2026-12-20 · 评审定稿 · [P11 已实现，试验性](../testing/2026-12-20-p11-motion.md) · [P10 已实现，实网未验证](../testing/2026-12-20-p10-review.md) · [P9 已实现](../testing/2026-12-20-p9-offline.md) · [P8 已实现](../testing/2026-12-20-p8-offline.md) · [分阶段实施计划](2026-12-20-ai-culling-plan.md) · [现有本地分析](2026-12-20-local-analysis-inbox.md) · [影像库主设计](2026-12-19-photo-library-design.md#review)
 
 **要解决的问题**　同一瞬间拍了二十张，清晰度最高的那张恰好有人闭眼。用户需要快速找到值得留下的几张，同时能看见候选之外的照片、知道推荐依据、自己决定是否精选。衡量收益时先看有没有漏掉人选，再看首选是否更准、操作是否更快。
 
 **设计决定**　保留默认离线流程。把本地视觉特征、DeepSeek 多图复评、个人偏好排序拆成三个可独立关闭的能力。先证明本地候选覆盖率，再为用户选定的少数疑难组请求云端意见。个人模型在本地训练，断网也能排序。任何建议均无权改动分组、固定代表图、筛选决定、原件、导出、Immich 发布或备份。
 
-本文描述持久图库的下一版方案。第 1 节记录已存在的行为，后续接口、数值、表结构和阶段门槛均为设计值，须按实施计划验证。已接入 DeepSeek 官方静态复评适配器，真实账号调用和账单未经验证，未用个人照片测出收益。临时工作集、手机接收、命令行整理流程继续独立运行。
+本文描述持久图库的下一版方案。第 1 节记录已存在的行为，后续接口、数值、表结构和阶段门槛均为设计值，须按实施计划验证。已接入 DeepSeek 官方多图复评适配器，真实账号调用和账单未经验证，未用个人照片测出收益。临时工作集、手机接收、命令行整理流程继续独立运行。
 
 [代码基线](#base) · [体验与边界](#flow) · [初筛](#local) · [动态与派生图](#media) · [复评契约](#api) · [授权与费用](#send) · [偏好学习](#personal) · [数据与恢复](#storage) · [接口与运行](#bridge) · [验证](#evaluation)
 
 <a id="base"></a>
 ## 1. 两仓接入点
 
-以下为设计时的代码基线。v4 迁移、独立盲评与规则候选已在 P8 交付。P9 已交付可选离线包、组内补位和开发集四路对照，见[实现与限制](../testing/2026-12-20-p9-offline.md)。P10 已交付仅封面的 DeepSeek 复评、费用账本、三次合成图核验和离线 L/D 对照。实际接口、默认开关和未验证项见 [P10 交付记录](../testing/2026-12-20-p10-review.md)。动态取帧和新版个人排序仍处于设计阶段。
+以下为设计时的代码基线。v4 迁移、独立盲评与规则候选已在 P8 交付。P9 已交付可选离线包、组内补位和开发集四路对照，见[实现与限制](../testing/2026-12-20-p9-offline.md)。P10 已交付仅封面的 DeepSeek 复评、费用账本、三次合成图核验和离线 L/D 对照。实际接口、默认开关和未验证项见 [P10 交付记录](../testing/2026-12-20-p10-review.md)。P11 已交付动态取帧、单帧授权、独立动态盲评与离线对照。HEIC、HEVC 及设备限制见 [P11 交付记录](../testing/2026-12-20-p11-motion.md)。新版个人排序尚未实施。
 
 核对了 GitHub 默认分支、工作树 HEAD 和 [App 的 Cargo.toml](../../src-tauri/Cargo.toml)。[muffin-tidy 主仓 ae4b1be](https://github.com/i-mufeng/muffin-tidy/tree/ae4b1be728bb05ef71cd4b9e0a056eb1c70c8265) 位于 `master`，[桌面端 237ce55](https://github.com/i-mufeng/muffin-tidy-app/tree/237ce554d39eafda91acb4dfcc21cfea1677ea32) 位于 `main`。App 的 `tidy-core`、`tidy-catalog` 和测试用 `tidy-fixtures` 已固定至同一主仓提交。以下链接中的主仓文件固定到该提交，桌面文件用仓内相对路径。
 
@@ -131,7 +131,7 @@ flowchart TD
 | HEIF/HEIC 内含 mpvd、不明容器、独立视频 | 保持现有本地可用能力 | 首版不参与动态复评，不能以扩展名推断为普通静图 |
 | 附带 RAW、XMP、AAE | 仅使用明确的可用主图 | 附属成员不发送，也不承诺呈现第三方编辑效果 |
 
-在 Windows 原生原型中用 Media Foundation Source Reader 读取有界流，只开视频轨。默认在有效时长的 25%、75% 各取一帧，保留实际 PTS、解码器修订、轨道方向、像素摘要和来源角色。按[微软定位语义](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsourcereader-setcurrentposition)，从目标前的关键帧顺序解码，选时间最接近的一帧，不能把请求时间写作实际时间。限制每资产视频时长 10 秒、至多解码 300 帧、墙钟 8 秒。无有效 PTS、重复时间点、超限、缺 HEVC、旋转未确认或颜色异常时停在本地。
+Windows 使用隔离子进程中的 Media Foundation Source Reader 读取有界流，只开视频轨。默认在有效时长的 25%、75% 各取一帧，保留实际 PTS、解码器修订、轨道方向、像素摘要和来源角色。短片从头[顺序解码](https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/nf-mfreadwrite-imfsourcereader-readsample)，核对容器时间表与实际 PTS，选距离最近的一帧，同距优先较早帧。限制每资产视频时长 10 秒、至多解码 300 帧、墙钟 8 秒。无有效 PTS、重复时间点、超限、缺 HEVC、旋转未确认或颜色异常时停在本地。
 
 - 每个附加帧都可能含旁人或封面之外的场景，默认不选。UI 逐帧展示勾选、帧数、增加的费用与「只比较这些时刻」提示。不上传视频、音轨、实况 UUID、绝对时间或地理位置。
 - 取帧失败不得沿用原确认。允许用户重新预演纯封面模式，结果标记 `cover_only`。动态与纯封面分别缓存。选中帧只说明这个瞬间好看，不写封面、不抽帧另存、不改变 Immich 实况关系。

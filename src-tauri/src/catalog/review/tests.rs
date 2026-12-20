@@ -1,5 +1,7 @@
 //! Full V08-V12 bridge with a generated v4 library and a counted transport.
 use super::*;
+#[cfg(windows)]
+mod motion;
 use std::sync::atomic::{AtomicUsize, Ordering};
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 fn fake(n: usize) -> deepseek::Reply {

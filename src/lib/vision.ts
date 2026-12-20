@@ -14,6 +14,7 @@ export interface TrialGroup {
   status: "done" | "pending" | "choose" | "none" | "skip";
 }
 export interface Trial {
+  motion?: boolean;
   trial_id: string; split: Split; seq: number; groups: TrialGroup[];
   state: "open" | "sealed" | "withdrawn" | "invalid" | "consumed";
 }

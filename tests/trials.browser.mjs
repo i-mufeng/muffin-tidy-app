@@ -15,10 +15,10 @@ try {
   await page.evaluate(async () => {
     const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
     mockConvertFileSrc("linux");
-    const assets = Array.from({ length: 4 }, (_, i) => ({
+    const assets = Array.from({ length: 13 }, (_, i) => ({
       asset_id: "a" + i, asset_rev: 1, decision_rev: 2, decision: "keep", state: "complete",
       favorite: true, rating: 4, capture_time: "", evidence: "来源记录",
-      members: [{ name: "sample" + i + ".jpg", bytes: 1234, role: "photo", ordinal: 0, owner_ext: "", file_id: "f" + i }],
+      members: [{ name: "sample" + i + ".jpg", bytes: 1234, role: i < 4 ? "photo" : "embedded", ordinal: 0, owner_ext: "", file_id: "f" + i }],
     }));
     const image = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>');
     let seq = 9, nonce = 0, trial, frozen;
@@ -38,13 +38,13 @@ try {
       }
       if (r.session !== "s") throw new Error("old session");
       if (r.action === "view" || r.action === "focus") return null;
-      if (r.action === "stats") return { files: 4, assets: 4, unassembled: 0, change_seq: seq, pending_changes: !!trial };
-      if (r.action === "page") return { seq, items: assets, total: 4, offset: 0, review: 0, selected: 0, focus_id: "a1" };
+      if (r.action === "stats") return { files: assets.length, assets: assets.length, unassembled: 0, change_seq: seq, pending_changes: !!trial };
+      if (r.action === "page") return { seq, items: assets, total: assets.length, offset: 0, review: 0, selected: 0, focus_id: "a1" };
       if (r.action === "preview") return image;
       if (r.action === "trial_list") return trial ? [structuredClone(trial)] : [];
       if (r.action === "trial_open") {
         if (r.plan.seq !== seq || !r.operation_id) throw new Error("wrong version");
-        trial = { trial_id: "trial", seq: ++seq, state: "open", split: r.plan.split,
+        trial = { motion:r.motion, trial_id: "trial", seq: ++seq, state: "open", split: r.plan.split,
           groups: r.plan.groups.map((g,i) => ({ group_id: "g"+i, event_id: "e1",
             members: [...g].reverse(), status: "pending", blocked: false })) };
         return structuredClone(trial);
@@ -52,7 +52,8 @@ try {
       if (r.action === "analysis_crop") {
         if (!r.group_id || r.trial_id !== "trial" || r.zoom !== 1) throw new Error("wrong group");
         if (window.failCrop && r.asset_id === "a0") throw new Error("missing decoder");
-        return image;
+        if (r.motion && r.asset_id === "a4" && window.shortFrame) return [image,image];
+        return r.motion ? [image,image,image] : image;
       }
       if (r.action === "trial_choice") {
         if (r.choice.seq !== seq) throw new Error("stale");
@@ -174,6 +175,50 @@ try {
   assert.deepEqual((await log("trial_comparison")).map(r => r.revision), ["v1",null]);
   await run("撤回试验…"); await run("确认撤回");
   assert.equal((await log("trial_choice")).at(-1).choice.action, "withdraw");
+  await run("浏览照片");
+  for (let i=4; i<13; i++) await page.getByLabel("勾选 sample" + i + ".jpg").check();
+  await run("全组盲评"); await run("把跨页勾选的 9 项移入新组");
+  await page.getByLabel("动态盲评（封面及两个瞬间）").check();
+  await page.evaluate(() => { window.shortFrame = true; });
+  await run("冻结范围并开始");
+  const firstPage = panel.getByText("第 1 / 2 页 · 已查看 1 页");
+  const motionCrops = async () => (await log("analysis_crop")).filter(r => r.motion);
+  await firstPage.waitFor();
+  assert.equal(await panel.locator(".frame img").count(),24);
+  assert.equal((await motionCrops()).length,8);
+  assert.ok(await panel.getByRole("radio").first().isDisabled());
+  assert.ok(await btn("提交首选").isDisabled());
+  assert.ok(await btn("无合格项").isDisabled());
+  // The last item's cover and a single frame do not complete the trial.
+  await run("下页画面");
+  await btn("重试全组").waitFor();
+  assert.ok(await btn("提交首选").isDisabled());
+  assert.ok(await btn("无合格项").isDisabled());
+  await page.evaluate(() => { window.shortFrame = false; });
+  await run("重试全组");
+  await firstPage.waitFor();
+  assert.ok(await btn("无合格项").isDisabled());
+  await run("下页画面");
+  await panel.getByText("第 2 / 2 页 · 已查看 2 页").waitFor();
+  assert.equal(await panel.locator(".frame img").count(),3);
+  await panel.getByRole("img",{name:"照片 9 瞬间 2"}).waitFor();
+  const loaded = (await motionCrops()).slice(-9);
+  assert.deepEqual(loaded.map(r=>r.asset_id),Array.from({length:9},(_,i)=>"a"+(12-i)));
+  assert.ok(loaded.every(r => r.member.asset_id === r.asset_id && r.member.asset_rev === 1));
+  await panel.getByRole("radio",{name:"照片 9 · 首选"}).check();
+  await run("上页画面");
+  await panel.getByText("第 1 / 2 页 · 已查看 2 页").waitFor();
+  await panel.getByRole("checkbox",{name:"必留"}).first().check();
+  await run("下页画面");
+  await panel.getByText("第 2 / 2 页 · 已查看 2 页").waitFor();
+  assert.ok(await panel.getByRole("radio",{name:"照片 9 · 首选"}).isChecked());
+  assert.doesNotMatch(await panel.innerText(), /代表图|sample|\.jpg|评分|模型|候选/);
+  await run("提交首选");
+  const motionChoice=(await log("trial_choice")).at(-1).choice;
+  assert.equal(motionChoice.first,"a4");
+  assert.deepEqual(motionChoice.required,["a12"]);
+  await panel.getByText("动态偏好已单独封存，不参与封面训练或评分。").waitFor();
+  assert.equal(await btn("计算并冻结报告").count(),0);
   for (const name of ["analysis_edit","analyze","suggestions","vision_analyze","decide","publish_plan"]) {
     assert.equal((await log(name)).length, 0);
   }

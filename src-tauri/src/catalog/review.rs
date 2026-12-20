@@ -1,4 +1,4 @@
-//! Native-only static review. No IPC accepts a path, model, secret, body or verdict.
+//! Native-only cover and motion review. No IPC accepts a path, model, secret, body or verdict.
 mod gate;
 mod preview;
 mod store;
@@ -35,6 +35,8 @@ pub(super) struct Review {
     page: Option<Page>,
     operations: HashMap<String, String>,
     visible: HashMap<String, Visible>,
+    // Opaque set digest and label order only, never an authorization.
+    paired_orders: HashMap<String, Vec<usize>>,
     preparing: bool,
 }
 struct Visible {
@@ -86,6 +88,7 @@ pub(super) fn shutdown(s: &mut Session) -> Result<()> {
     gate::revoke(Some(&s.token), None, None);
     s.review.page = None;
     s.review.visible.clear();
+    s.review.paired_orders.clear();
     s.catalog.review_close()
 }
 // Unexpected reload/close cannot leave a reusable approval.
@@ -100,6 +103,7 @@ pub(crate) fn webview_gone() {
 pub(super) fn invalidate(s: &mut Session, erase: bool) -> Result<()> {
     retire(s)?;
     s.review.visible.clear();
+    s.review.paired_orders.clear();
     if erase {
         let _ = Store::open(&s.catalog).and_then(|d| d.clear());
     }
@@ -234,12 +238,23 @@ fn status(s: &mut Session) -> Result<Value> {
             page.and_then(|p| p.slots.get(r.request_no as usize))
                 .map(Slot::labels)
         });
+        let scope = labels.as_ref().map(|items| {
+            if items.iter().any(|v| {
+                v["frames"]
+                    .as_array()
+                    .is_some_and(|frames| !frames.is_empty())
+            }) {
+                "with_frames"
+            } else {
+                "cover_only"
+            }
+        });
         let row_note = r.reason.as_deref().map(reason).or_else(|| {
             (seen.is_none() && matches!(r.state.as_str(), "ranked" | "abstained" | "cached"))
                 .then_some("当前会话无法展示建议，请核对费用。查看已有缓存不会重新发送。")
         });
         jobs.push(json!({"plan_id":r.plan_id,"request_id":r.request_id,"number":r.request_no+1,
-           "version":r.version,"state":r.state,"note":row_note,"charge_state":charge.map(|q|&q.state),"budget_day":charge.map(|q|&q.budget_day),"labels":labels,"result":seen.map(|v|&v.record.verdict),
+           "version":r.version,"state":r.state,"note":row_note,"charge_state":charge.map(|q|&q.state),"budget_day":charge.map(|q|&q.budget_day),"labels":labels,"scope":scope,"result":seen.map(|v|&v.record.verdict),
            "expires_at":page.map(|p|p.expires),"amount_micro":charge.map_or(0,|q|q.settled_micros.unwrap_or(q.reserved_micros)),
            "input_tokens":charge.and_then(|q|q.prompt_tokens),"output_tokens":charge.and_then(|q|q.completion_tokens)}));
     }

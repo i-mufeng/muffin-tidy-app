@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { catalogCall, keyOf } from "./catalog";
+import { previewMatches } from "./review";
 import type { ConfigAction, PreviewInput, ReviewCharge, ReviewGroup, ReviewJob,
   ReviewPilot, ReviewPlan, ReviewSource, ReviewStatus } from "./review";
 import { useCatalogStore } from "../stores/catalog";
@@ -127,10 +128,16 @@ export function useReviewSession(source: ReviewSource) {
     if (plan.value || active.value || !status.value) return;
     const args: PreviewInput = { query: source.query, profile: source.profile,
       seq: test ? status.value.seq : source.seq, pilot: test,
-      groups: groups.map(g => ({ ...g, selected: g.selected.map(keyOf) })) };
+      groups: groups.map(g => ({ ...g, selected: g.selected.map(keyOf),
+        frames: g.selected.flatMap(a => g.frames.filter(f => f.asset_id === a.asset_id)
+          .map(({ asset_id, slot }) => ({ asset_id, slot })).sort((a, b) => a.slot - b.slot)) })) };
     return run("review_preview", async current => {
       const draft = await call<ReviewPlan>("review_preview", { ...args });
       if (!current()) return end(draft.plan_id);
+      if (!previewMatches(args, draft)) {
+        end(draft.plan_id);
+        throw new Error("预演与勾选的封面、附帧或费用不一致，已撤销。请重新核对。");
+      }
       plan.value = draft;
       pilot.value = test;
     });

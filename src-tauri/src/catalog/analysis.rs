@@ -74,12 +74,17 @@ pub(super) fn read_frame(path: &Path, hardware: bool) -> Result<Option<Frame>> {
 pub(super) struct BlindPreviews {
     groups: VecDeque<PreviewGroup>,
 }
+mod motion_blind;
+enum Viewed {
+    Cover(String),
+    Motion(motion_blind::Inputs),
+}
 struct PreviewGroup {
     group: (String, String),
-    revisions: HashMap<String, (i64, String)>,
+    revisions: HashMap<String, (i64, Viewed)>,
 }
 impl BlindPreviews {
-    fn remember(&mut self, req: &Value, rev: String) -> Result<()> {
+    fn remember(&mut self, req: &Value, rev: Viewed) -> Result<()> {
         let group = (
             field(req, "trial_id")?.to_owned(),
             field(req, "group_id")?.to_owned(),
@@ -109,7 +114,9 @@ impl BlindPreviews {
     }
 }
 
-fn choose(registry: &mut Registry, req: &Value) -> Result<Value> {
+fn choose(req: &Value) -> Result<Value> {
+    let registry = state()?;
+    let mut dynamic = vec![];
     registry.session(req)?;
     let choice: TrialChoice = value(req, "choice")?;
     let session = registry.current.as_ref().context("图库已关闭")?;
@@ -120,20 +127,33 @@ fn choose(registry: &mut Registry, req: &Value) -> Result<Value> {
             .iter()
             .find(|p| p.group.0 == choice.trial_id && p.group.1 == choice.group_id)
             .context("请先完整查看当前盲评组")?;
-        let group = session
+        let trial = session
             .catalog
             .trial_list()?
             .into_iter()
             .find(|t| t.trial_id == choice.trial_id)
-            .and_then(|t| t.groups.into_iter().find(|g| g.group_id == choice.group_id))
+            .context("缺少试验")?;
+        let group = trial
+            .groups
+            .into_iter()
+            .find(|g| g.group_id == choice.group_id)
             .context("盲评组已失效")?;
         for r in group.members {
             let (version, stamp) = previews
                 .revisions
                 .get(&r.asset_id)
                 .context("请先查看全组原片")?;
+            ensure!(*version == r.asset_rev, "预览版本无效");
+            let stamp = match (trial.motion, stamp) {
+                (false, Viewed::Cover(s)) => s,
+                (true, Viewed::Motion(input)) => {
+                    dynamic.push((r, input.clone()));
+                    continue;
+                }
+                _ => bail!("请核对全组盲评所需的全部画面"),
+            };
             let path = preview_path(
-                registry,
+                &registry,
                 &json!({"action":"analysis_crop", "session":session.token,
                 "asset_id":r.asset_id, "asset_rev":r.asset_rev}),
             )?;
@@ -143,7 +163,25 @@ fn choose(registry: &mut Registry, req: &Value) -> Result<Value> {
             );
         }
     }
+    let _held;
+    let mut registry = if dynamic.is_empty() {
+        registry
+    } else {
+        drop(registry);
+        _held = dynamic
+            .iter()
+            .map(|(_, i)| i.lock())
+            .collect::<Result<Vec<_>>>()?;
+        state()?
+    };
+    registry.session(req)?;
     let session = registry.current.as_mut().context("图库已关闭")?;
+    for (r, i) in dynamic {
+        ensure!(
+            motion_blind::Inputs::resolve(&session.catalog, &r)? == i,
+            "动态原件已变化"
+        );
+    }
     Ok(to_value(
         session
             .catalog
@@ -192,7 +230,7 @@ fn crop(req: &Value) -> Result<Value> {
             .as_mut()
             .context("图库已关闭")?
             .blind
-            .remember(req, rev)?;
+            .remember(req, Viewed::Cover(rev))?;
     }
     Ok(Value::String(base64_jpeg(bytes)))
 }
@@ -206,17 +244,25 @@ fn update<T>(req: &Value, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T
 pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Value> {
     let op = || field(req, "operation_id");
     if action == "analysis_crop" {
+        if req["motion"] == true {
+            return motion_blind::preview(req);
+        }
         return crop(req);
     }
     state()?.session(req)?;
     match action {
         "trial_open" => {
             return update(req, |cat| {
-                Ok(to_value(cat.trial_open(op()?, &value(req, "plan")?)?)?)
+                let plan = value(req, "plan")?;
+                Ok(to_value(if req["motion"] == true {
+                    cat.trial_open_motion(op()?, &plan)?
+                } else {
+                    cat.trial_open(op()?, &plan)?
+                })?)
             })
         }
         "trial_list" => return update(req, |cat| Ok(to_value(cat.trial_list()?)?)),
-        "trial_choice" => return choose(&mut *state()?, req),
+        "trial_choice" => return choose(req),
         "trial_report" => {
             let trial_id = field(req, "trial_id")?;
             let profile = Profile::default();
@@ -227,7 +273,9 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
                     .context("未找到试验")
             })?;
             ensure!(
-                trial.split == "dev" && matches!(trial.state.as_str(), "sealed" | "consumed"),
+                !trial.motion
+                    && trial.split == "dev"
+                    && matches!(trial.state.as_str(), "sealed" | "consumed"),
                 "仅支持已封存的开发集"
             );
             if trial.state == "sealed" {
@@ -388,7 +436,7 @@ fn late_preview_after_skipping_does_not_discard_the_next_group() -> Result<()> {
     for (g, a) in [("current", "1"), ("previous", "2"), ("current", "3")] {
         cache.remember(
             &json!({"trial_id":"t","group_id":g,"asset_id":a,"asset_rev":1}),
-            id(),
+            Viewed::Cover(id()),
         )?;
     }
     assert_eq!(cache.groups.front().unwrap().revisions.len(), 2);

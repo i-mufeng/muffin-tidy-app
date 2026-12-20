@@ -53,7 +53,8 @@ pub(super) fn confirm(req: &Value) -> Result<Value> {
                     .record(c, &r.group.set_key, at)?
                     .context("缓存失效，请重新预演")?;
                 ensure!(
-                    saved.request == r.group.request_key
+                    saved.masks == r.group.view_masks()?
+                        && saved.request == r.group.request_key
                         && r.group.cache_digest.as_ref() == Some(&saved.receipt()?),
                     "缓存更改，请重新预演"
                 );
@@ -153,16 +154,21 @@ impl Work {
     ) -> Result<Option<(Claim, std::thread::JoinHandle<deepseek::Reply>)>> {
         let r = self.item();
         let g = &r.group;
-        for cover in &self.covers {
-            cover.validate()?;
-        }
-        let body = deepseek::build(&self.covers)?;
+        let masks = g.view_masks()?;
+        let body = deepseek::build_views(&self.covers, &masks)?;
+        let hashes = g.jpeg_sha.iter().enumerate().flat_map(|(i, sha)| {
+            std::iter::once(sha).chain(
+                g.frames
+                    .iter()
+                    .filter(move |f| f.asset_index == i)
+                    .map(|f| &f.jpeg_sha),
+            )
+        });
         ensure!(
-            body.digest() == g.request_key
-                && self.covers.iter().map(|v| &v.sha).eq(g.jpeg_sha.iter()),
+            body.digest() == g.request_key && self.covers.iter().map(|v| &v.sha).eq(hashes),
             "成品或请求内容已变化"
         );
-        let send = prepare(body, &self.library, &self.binding, self.covers.len())?;
+        let send = prepare(body, &self.library, &self.binding, masks.len())?;
         let _leases = preview::verify(&self.items, &|| self.live())?;
         with_session(req, |s| {
             let p = s.review.page.as_mut().context("计划已失效")?;
@@ -181,7 +187,8 @@ impl Work {
             );
             let cached = store.record(c, &g.set_key, now())?.filter(|_| !g.refresh);
             if let Some(row) = &cached {
-                if row.request != g.request_key || row.mapping != self.mapping {
+                if row.masks != masks || row.request != g.request_key || row.mapping != self.mapping
+                {
                     c.review_cancel(&id(), &self.plan.plan_id, Some(&r.request_id), now())?;
                     p.slots[self.pos].release();
                     bail!("存在其他排列的缓存，请重新预演")
@@ -270,6 +277,7 @@ impl Work {
                     set: r.group.set_key.clone(),
                     request: r.group.request_key.clone(),
                     mapping: self.mapping.clone(),
+                    masks: r.group.view_masks()?,
                     verdict: verdict.clone(),
                     received: at,
                     model,

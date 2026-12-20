@@ -62,6 +62,52 @@ fn resolve(cat: &Catalog, asset_id: &str, asset_rev: i64) -> Result<Source> {
     })
 }
 
+/// Resolve through the playback member rules, never through a playback
+/// token. Consumers retain the exact verified handle throughout extraction.
+pub(super) fn review_file(cat: &Catalog, asset_id: &str, rev: i64) -> Result<(String, bool)> {
+    let source = resolve(cat, asset_id, rev)?;
+    let ext = source
+        .path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ensure!(
+        source.embedded || matches!(ext.as_str(), "mov" | "mp4"),
+        "不支持该实况视频格式"
+    );
+    Ok((source.file_id, source.embedded))
+}
+pub(super) fn review_bytes(
+    file: &mut File,
+    embedded: bool,
+    live: &impl Fn() -> bool,
+) -> Result<Vec<u8>> {
+    const MAX: u64 = 128 * 1024 * 1024;
+    file.rewind()?;
+    let size = file.metadata()?.len();
+    let range = if embedded {
+        embedded_video(file)?.context("内嵌视频区间无法核验")?
+    } else {
+        ensure!(
+            size <= MAX && valid_movie_in(file, true),
+            "配对视频超限或结构异常"
+        );
+        0..size
+    };
+    ensure!(
+        range.start < range.end && range.end <= size && range.end - range.start <= MAX,
+        "视频区间无效或超限"
+    );
+    file.seek(std::io::SeekFrom::Start(range.start))?;
+    let mut bytes = vec![0; (range.end - range.start) as usize];
+    for chunk in bytes.chunks_mut(256 * 1024) {
+        ensure!(live(), "预演已停止");
+        file.read_exact(chunk)?;
+    }
+    Ok(bytes)
+}
+
 fn is_video(file: &mut File, path: &Path) -> Result<bool> {
     file.rewind()?;
     let mut header = [0; 16];
@@ -203,6 +249,20 @@ pub(crate) fn serve(req: Request<Vec<u8>>, responder: tauri::UriSchemeResponder)
     tauri::async_runtime::spawn_blocking(move || {
         responder.respond(handle(&STATE, &req).unwrap_or_else(stream::empty));
     });
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn check_test_range(registry: &Mutex<Registry>, req: &Value) -> Result<()> {
+    let key = authorize(registry, req)?;
+    let http = Request::builder()
+        .uri(format!("mtidy-catalog://localhost/{key}"))
+        .header("Range", "bytes=0-15")
+        .body(vec![])?;
+    let part =
+        handle(registry, &http).map_err(|_| anyhow::anyhow!("video playback unavailable"))?;
+    assert_eq!(part.status(), 206);
+    assert_eq!(&part.body()[4..8], b"ftyp");
+    Ok(())
 }
 
 #[cfg(test)]

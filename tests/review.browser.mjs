@@ -26,6 +26,16 @@ try {
       asset_id:"item"+i, asset_rev:2, decision_rev:3, state:"complete", decision:"pending", favorite:false,
       capture_time:"", evidence:"", rating:0, members:[{name:"shot"+i+".jpg", bytes:99, file_id:"file"+i, role:"photo", ordinal:0}],
     }));
+    for (const [i, clip] of ["mov","mp4","mov",null].entries()) {
+      const still = assets[i].members[0];
+      still.role = clip ? "still" : "embedded";
+      if (i === 2) still.name = "shot2.HEIC";
+      if (i === 1) {
+        still.file_id = "file0";
+        still.name = "shot0.jpg"; // same cover and file name, different motion file
+      }
+      if (clip) assets[i].members.push({name:"video"+i+"."+clip,bytes:133,file_id:"motion"+i,role:"motion",ordinal:0});
+    }
     const groups = Array.from({length:10},(_,i)=>{
       const members = assets.slice(i*4,i*4+4).map(asset=>({ asset, score:82, reason:"规则", selection:"候选" }));
       return {group_id:"g"+i, snapshot_id:"snapshot"+i, manual:false, pinned_id:null,
@@ -98,16 +108,28 @@ try {
           if (!test && state.excluded) throw new Error("含已排除成员");
           const planned = (test ? [{mode:"send",selected:assets.slice(0,test==="pair"?2:4)}] : r.groups).map(g=>{
             const mode=g.mode;
-            return {mode, request_id:crypto.randomUUID(),refresh:!!g.refresh,reserve_micro:mode==="send"?25000:0,
-              cached_at:mode==="cache_only"?now:undefined,pictures:g.selected.map((m,i)=>({
+            const attached=g.frames||[];
+            if (window.badCodec && attached.length) throw new Error("无法解码动态照片");
+            const choices=window.missingFrame ? attached.slice(1) : attached;
+            const selected=choices.length?[...g.selected].reverse():g.selected;
+            const estimate=n=>Math.ceil(((n*1024+2048)*2+768*8)*6/5);
+            const frame_micro=mode==="send"?estimate(selected.length+choices.length)-estimate(selected.length):0;
+            return {mode, request_id:crypto.randomUUID(),refresh:!!g.refresh,reserve_micro:mode==="send"?estimate(selected.length)+frame_micro:0,
+              scope:choices.length?"with_frames":"cover_only", frame_micro,
+              cached_at:mode==="cache_only"?now:undefined,pictures:selected.map((m,i)=>({
+                asset_id:test?null:m.asset_id,selection_no:test?null:g.selected.indexOf(m)+1,
                 name:test?"合成"+i:assets.find(a=>a.asset_id===m.asset_id).members[0].name,label:"ABCD"[i],
                 width:300,height:150,bytes:963,local_rank:i+1,
                 url:window.invalidPic ? "https://untrusted.invalid/pixel":"http://mtidy-review.localhost/"+crypto.randomUUID(),
+                frames:choices.filter(f=>f.asset_id===m.asset_id).map(f=>({
+                  slot:f.slot,pts_100ns:f.slot===1?4420000:14570000,width:300,height:150,bytes:963,
+                  url:window.invalidFrame?"https://untrusted.invalid/frame":"http://mtidy-review.localhost/"+crypto.randomUUID(),
+                })),
               }))};
           });
           const calls=planned.filter(g=>g.mode==="send").length;
           plan={ plan_id:crypto.randomUUID(), digest:crypto.randomUUID(), expires_at:now+(window.expiring?2:599),
-            model:state.model,groups:planned,calls,reserve_micro:calls*25000 };
+            model:state.model,groups:planned,calls,reserve_micro:planned.reduce((n,g)=>n+g.reserve_micro,0) };
           const current=structuredClone(plan);
           if(window.delayPreview) await new Promise(resolve=>{window.finishPreview=resolve;});
           return current;
@@ -117,7 +139,8 @@ try {
           state.jobs=plan.groups.map((g,i)=>({
             plan_id:r.plan_id,number:i+1,request_id:g.request_id,expires_at:now+600,version:1,
             state:g.mode==="send"?"reserved":g.mode==="cache_only"?"cached":"local",amount_micro:g.reserve_micro,
-            labels:g.pictures.map(({label,name,local_rank})=>({label,name,local_rank})),
+            scope:g.scope,labels:g.pictures.map(({label,name,selection_no,local_rank,frames})=>({label,name,selection_no,local_rank,
+              frames:frames.map(({slot,pts_100ns})=>({slot,pts_100ns}))})),
           }));
           if(window.waitAuth) await new Promise(resolve=>{window.finishAuth=resolve;});
           return status();
@@ -155,7 +178,9 @@ try {
             job.state="abstained";job.result={reason:"too_similar"};
           } else {
             job.state="ranked";
-            job.result={order:job.labels.map(l=>l.label).reverse(),evidence:[{id:"B",tags:["framing","clear_subject"]}]};
+            job.result={order:job.labels.map(l=>l.label).reverse(),evidence:job.labels.map(l=>({
+              id:l.label,view:l.frames.length?"f"+l.frames[0].slot:"cover",tags:["framing","clear_subject"],
+            }))};
           }
           return status();
         }
@@ -281,6 +306,7 @@ try {
   const manual=(await calls("review_preview")).at(-1);
   assert.deepEqual(manual.groups.map(g=>g.selected.length),[3,2]);
   assert.deepEqual(manual.groups.flatMap(g=>g.selected.map(a=>a.asset_id)),["item0","item1","item2","item3","item4"]);
+  assert.ok(manual.groups.every(g=>!g.frames.length));
   await click("撤销预演");
   await click("按原组取候选");
   await set({invalidPic:true});
@@ -347,6 +373,79 @@ try {
   await click("发送第 3 组");
   await page.getByText(/差别太小/).first().waitFor();
   await click("撤销整批");
+  await back();
+  await set({abstain:false});
+  for (let i=0;i<4;i++) await marks.nth(i).check();
+  await prepare();
+  const pickFrame=(n,slot)=>page.getByRole("checkbox",{name:new RegExp("第 1 组第 "+n+" 项 .* 附帧 "+slot+"$")});
+  const localPreview=()=>click("预演本批 1 组");
+  assert.equal(await page.getByRole("checkbox",{name:/附帧 [12]$/}).count(),8);
+  await page.getByText("本批已选 0 帧").waitFor();
+  // Four assets, eight extra frames. Choose in reverse order and verify
+  // chronological delivery even after native label randomization.
+  for (let n=1;n<=4;n++) for (const slot of [2,1]) await pickFrame(n,slot).check();
+  await localPreview();await draft.waitFor();
+  const choices=(await calls("review_preview")).at(-1).groups[0].frames;
+  assert.deepEqual(choices,[0,1,2,3].flatMap(i=>[1,2].map(slot=>({asset_id:"item"+i,slot}))));
+  assert.equal(await draft.locator("figure").count(),12);
+  for (const [label,position] of [["C",2],["D",1]]) {
+    const caption = "组内原第 " + position + " 项 · shot0.jpg";
+    for(const view of [""," 附帧 1"," 附帧 2"]) {
+      const zoom = btn("放大第 1 组 " + label + view);
+      await draft.locator("figure").filter({has:zoom}).getByText(caption,{exact:false}).waitFor();
+    }
+  }
+  await draft.getByText("其中附帧额外预留 ¥0.019661").waitFor();
+  await click("放大第 1 组 D 附帧 2");
+  await page.getByRole("dialog").getByText(/1\.457 秒 · 组内原第 1 项 · shot0\.jpg/).waitFor();
+  await click("关闭大图");
+  await consent.check();
+  const confirmCount=(await calls("review_confirm")).length;
+  const endCount=(await calls("review_end")).length;
+  await click("撤回第 1 组 D 附帧 1");
+  await page.getByText("本批已选 7 帧").waitFor();
+  assert.equal((await calls("review_end")).length,endCount+1);
+  assert.equal((await calls("review_confirm")).length,confirmCount);
+  assert.ok(!(await pickFrame(1,1).isChecked()));
+  assert.ok(await pickFrame(1,2).isChecked());
+  await localPreview();await draft.waitFor();
+  assert.ok(!(await consent.isChecked()));
+  assert.ok(await btn("确认授权 11 张并预留费用").isDisabled());
+  await click("撤销预演");
+  await click("本批改为仅封面");
+  await pickFrame(1,2).check();
+  await set({badCodec:true});
+  await localPreview();
+  await page.getByText("无法解码动态照片",{exact:true}).waitFor();
+  assert.equal(await draft.count(),0);
+  assert.ok(await pickFrame(1,2).isChecked());
+  await set({badCodec:false,missingFrame:true});
+  await localPreview();
+  await page.getByText(/预演与勾选的封面、附帧或费用不一致/).waitFor();
+  assert.equal(await draft.count(),0);
+  await set({missingFrame:false,invalidFrame:true});
+  await localPreview();
+  await draft.getByText(/成品加载失败/).waitFor();
+  assert.ok(await consent.isDisabled());
+  await click("撤销预演");
+  await set({invalidFrame:false});
+  await click("本批仅用缓存");
+  await localPreview();
+  await draft.getByText("其中附帧额外预留 ¥0.00").waitFor();
+  await click("确认仅在本机处理");
+  assert.equal((await calls("review_advance")).length,8);
+  await click("本批全部允许请求");
+  await localPreview();await confirm(5);
+  await page.getByText("封面与附帧",{exact:true}).waitFor();
+  await click("发送第 1 组");
+  await page.getByText("D · 附帧 2（1.457 秒） · 构图、主体清晰").waitFor();
+  const history=page.getByRole("region",{name:"复评任务"});
+  await history.getByText(/C · 组内原第 2 项 · shot0\.jpg/).first().waitFor();
+  await history.getByText(/D · 组内原第 1 项 · shot0\.jpg/).first().waitFor();
+  await back();
+  await click("清空勾选");
+  await prepare();
+  await page.getByText("本批已选 0 帧").waitFor();
   await click("设置与限额");
   await click("更换凭据");await click("断开并删除凭据…");await click("确认断开");
   await click("重试清理凭据");
@@ -357,7 +456,7 @@ try {
   await back();
   await page.evaluate(()=>window.finishPreview());
   await page.waitForFunction(count=>window.calls.filter(r=>r.action==="review_end").length>count,count);
-  assert.equal((await calls("review_advance")).length,8);
+  assert.equal((await calls("review_advance")).length,9);
   const all = await page.evaluate(()=>window.calls.filter(r=>r.action.startsWith("review_")));
   assert.ok(all.every(r=>r.session==="own" && r.operation_id));
   assert.equal(new Set(all.map(r=>r.operation_id)).size,all.length);
@@ -365,7 +464,7 @@ try {
   assert.deepEqual(await page.evaluate(()=>window.fail),[]);
   assert.deepEqual(external,[]);
   assert.deepEqual(errors,[]);
-  console.log("DeepSeek mock preview, manual grants, single-step requests, cleanup, cancellation and pilot ledger passed");
+  console.log("DeepSeek mock static and motion previews, manual grants, frame removal, billing and cancellation passed");
 } catch (error) {
   console.error(await page.locator(".review-sheet [role=alert]").allTextContents(),errors);
   throw error;

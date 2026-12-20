@@ -60,7 +60,7 @@
         :selection="[...chosen.values()]" :options="options(offset)" :preferred="preferences" @review="startReview" />
       <div v-if="result && !blind && !pair" class="lib-row lib-box">
         <button :disabled="lib.busy" @click="startReview()">准备 DeepSeek 复评</button>
-        <span class="lib-muted">{{ count ? "使用跨页勾选的 " + count + " 项" : "使用当前页候选" }} · 先在本机核对封面与费用，逐组手动发送</span>
+        <span class="lib-muted">{{ count ? "使用跨页勾选的 " + count + " 项" : "使用当前页候选" }} · 可为动态照片单独选帧，先在本机核对图片与费用，逐组手动发送</span>
       </div>
       <details v-if="evaluation" class="lib-box">
         <summary>偏好与盲评 · {{ evaluation.active ? "已启用个性化排序" : "使用规则排序" }}</summary>
@@ -103,7 +103,7 @@
           <div class="lib-row">
             <strong>跨页已选 {{ count }} 项</strong>
             <button v-if="!blind" :disabled="lib.busy || !visiblePhotos.length || count + visiblePhotos.length > 1024"
-              title="按页面顺序追加当前展开的 JPEG 和 PNG 照片，最多跨页勾选 1024 项" @click="checkVisible">勾选本页可见照片</button>
+              title="按页面顺序追加可复评照片与实况组合，最多跨页勾选 1024 项" @click="checkVisible">勾选本页可见照片</button>
             <button :disabled="lib.busy || !count" @click="chosen.clear()">清空勾选</button>
             <label><input v-model="blind" type="checkbox" :disabled="lib.busy" @change="chosen.clear()">盲评模式</label>
             <button :disabled="lib.busy || !comparable" @click="compare">{{ blind ? "开始盲评" : "并排比较" }}</button>
@@ -189,7 +189,7 @@ import { useCatalogStore } from "../../stores/catalog";
 import { filters, keyOf, type Asset } from "../../lib/catalog";
 import type { CandidateGroup as Group } from "../../lib/vision";
 import ReviewWorkspace from "./ReviewWorkspace.vue";
-import type { ReviewSource } from "../../lib/review";
+import { reviewablePhoto, type ReviewSource } from "../../lib/review";
 import SemanticReview from "./SemanticReview.vue";
 import AnalysisCompare from "./AnalysisCompare.vue";
 import CatalogPhoto from "./CatalogPhoto.vue";
@@ -312,8 +312,7 @@ const groups = computed(() => {
 });
 
 const visiblePhotos = computed(() => groups.value.flatMap(g => displayed(g).map(m => m.asset)).filter(a =>
-  !chosen.value.has(a.asset_id) && a.state === "complete" && a.decision !== "reject" &&
-  a.members.some(m => ["photo", "still", "embedded"].includes(m.role) && /\.(jpe?g|png)$/i.test(m.name))));
+  !chosen.value.has(a.asset_id) && reviewablePhoto(a)));
 function checkVisible() {
   if (count.value + visiblePhotos.value.length > 1024) return;
   for (const asset of visiblePhotos.value) chosen.value.set(asset.asset_id, asset);

@@ -540,6 +540,10 @@ fn base64_jpeg(bytes: Vec<u8>) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if vision::frames::run_worker_if_requested() {
+        return;
+    }
     tauri::Builder::default()
         .setup(|app| {
             catalog::start_scheduler(app.handle().clone());
