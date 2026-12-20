@@ -20,6 +20,7 @@
         <small v-if="selection.length" class="lib-muted">仅在跨页勾选范围内重新计算，不继承整组的临时换入。清空勾选后，初筛当前页会保留临时换入。</small>
         <p v-if="error" role="alert" class="lib-warning">{{ error }}。仍可使用原有规则。</p>
         <template v-if="result">
+          <div><button :disabled="lib.busy" @click="emit('review', result.groups.map(r => r.group))">用初筛结果准备复评</button></div>
           <p role="status">新计算 {{ result.computed }} 项 · 命中缓存 {{ result.hits }} 项 · 后端降级 {{ result.retries }} 次</p>
           <article v-for="(row,i) in result.groups" :key="row.group.group_id" class="lib-stack">
             <div class="lib-row">
@@ -52,6 +53,7 @@ import type { CandidateGroup, LocalConfig, LocalResult } from "../../lib/vision"
 import VisionPackage from "./VisionPackage.vue";
 import CatalogPhoto from "./CatalogPhoto.vue";
 const lib = useCatalogStore();
+const emit = defineEmits<{ review: [groups: CandidateGroup[]] }>();
 const props = defineProps<{
   seq: number; offset: number; paused: boolean; groups: CandidateGroup[]; selection: Asset[];
   options: Record<string, unknown>; preferred: Record<string, Asset[]>;

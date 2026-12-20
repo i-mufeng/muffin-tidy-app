@@ -8,7 +8,7 @@ import {
 
 export const PAGE_SIZE = 48;
 const initialView = (): View => ({ filter: "all", sort: "newest", offset: 0, focus_id: null });
-type Panel = "browse" | "intake" | "export" | "backup" | "merge" | "lightbox" | "analysis" | "trials" | "publish" | "protection" | "inbox";
+type Panel = "browse" | "intake" | "export" | "backup" | "merge" | "lightbox" | "analysis" | "review" | "trials" | "publish" | "protection" | "inbox";
 type Write = { operation_id: string; changes: Change[] } | { operation_id: string; original_id: string };
 interface Checked extends AssetKey { name: string; members: Asset["members"]; state: string }
 

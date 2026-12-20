@@ -543,6 +543,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             catalog::start_scheduler(app.handle().clone());
+            catalog::review::start_sweeper();
             Ok(())
         })
         .plugin(tauri_plugin_opener::init())
@@ -553,6 +554,19 @@ pub fn run() {
         })
         .register_asynchronous_uri_scheme_protocol("mtidy-video", |_, req, res| {
             stream::serve(req, false, res)
+        })
+        .on_page_load(|_, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                catalog::review::webview_gone();
+            }
+        })
+        .on_window_event(|_, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                catalog::review::webview_gone();
+            }
+        })
+        .register_asynchronous_uri_scheme_protocol("mtidy-review", |_, req, res| {
+            catalog::review::serve(req, res)
         })
         .register_asynchronous_uri_scheme_protocol("mtidy-catalog", |_, req, res| {
             catalog::motion::serve(req, res)

@@ -2410,6 +2410,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "chrono",
+ "crc32fast",
  "dunce",
  "filetime",
  "hex",
@@ -4349,7 +4350,7 @@ dependencies = [
 [[package]]
 name = "tidy-catalog"
 version = "0.1.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=ca472ffd99716de02da0ea0b68dce7542ab6827d#ca472ffd99716de02da0ea0b68dce7542ab6827d"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=bd4456a077182bf48da9f40ff8565c918a3e092f#bd4456a077182bf48da9f40ff8565c918a3e092f"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4373,7 +4374,7 @@ dependencies = [
 [[package]]
 name = "tidy-core"
 version = "0.1.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=ca472ffd99716de02da0ea0b68dce7542ab6827d#ca472ffd99716de02da0ea0b68dce7542ab6827d"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=bd4456a077182bf48da9f40ff8565c918a3e092f#bd4456a077182bf48da9f40ff8565c918a3e092f"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4389,7 +4390,7 @@ dependencies = [
 [[package]]
 name = "tidy-fixtures"
 version = "1.0.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=ca472ffd99716de02da0ea0b68dce7542ab6827d#ca472ffd99716de02da0ea0b68dce7542ab6827d"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=bd4456a077182bf48da9f40ff8565c918a3e092f#bd4456a077182bf48da9f40ff8565c918a3e092f"
 dependencies = [
  "filetime",
  "serde",

@@ -157,6 +157,7 @@ fn stale_directory_tokens_require_a_new_picker_selection() -> Result<()> {
 
 #[test]
 fn offline_trial_requires_all_previews_and_freezes_a_real_cpu_report() -> Result<()> {
+    let _serial = REGISTRY_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempdir()?;
     let media = tempdir()?;
     let source = tempdir()?;

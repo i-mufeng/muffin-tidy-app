@@ -1,5 +1,6 @@
 <template>
   <section id="catalog-analysis" ref="screen" class="lib-screen">
+    <ReviewWorkspace v-if="review" :source="review" @back="backFromReview" />
     <AnalysisCompare v-if="pair" :pair="pair" :blind="blind" @back="closeCompare" @prefer="prefer" />
     <div v-if="scope" class="lib-sheet lib-stack analysis">
       <div class="lib-row">
@@ -20,7 +21,7 @@
         </div>
       </section>
     </div>
-    <div v-else v-show="!pair" class="lib-sheet lib-stack analysis">
+    <div v-else v-show="!pair && !review" class="lib-sheet lib-stack analysis">
       <header class="lib-stack">
         <div class="lib-row">
           <h1>相似与评分</h1>
@@ -50,13 +51,17 @@
         </div>
         <p class="lib-muted">
           按设备、拍摄时间和画面相似度分组。缓存仅供参考，不能证明原件当前完好。
-          建议不会改动原件、星级或筛选决定，也不会上传照片。回到「浏览照片」可按原顺序查看。
+          本地分析不会改动原件、星级或筛选决定，也不会上传照片。回到「浏览照片」可按原顺序查看。
           已显示建议的拍摄事件不能再用于独立盲评。
         </p>
       </header>
 
       <SemanticReview v-if="result && !blind && !pair" :seq="result.seq" :paused="result.paused" :groups="result.groups" :offset="offset"
-        :selection="[...chosen.values()]" :options="options(offset)" :preferred="preferences" />
+        :selection="[...chosen.values()]" :options="options(offset)" :preferred="preferences" @review="startReview" />
+      <div v-if="result && !blind && !pair" class="lib-row lib-box">
+        <button :disabled="lib.busy" @click="startReview()">准备 DeepSeek 复评</button>
+        <span class="lib-muted">{{ count ? "使用跨页勾选的 " + count + " 项" : "使用当前页候选" }} · 先在本机核对封面与费用，逐组手动发送</span>
+      </div>
       <details v-if="evaluation" class="lib-box">
         <summary>偏好与盲评 · {{ evaluation.active ? "已启用个性化排序" : "使用规则排序" }}</summary>
         <div class="lib-stack experiment">
@@ -86,7 +91,7 @@
             <button class="lib-tail" :disabled="lib.busy" @click="clearing = true">清除分析缓存…</button>
           </div>
           <div v-if="clearing" class="lib-row lib-warning">
-            清除本图库所有模型、常规特征和离线 AI 向量，保留偏好、人工分组、反馈与原决定。解码失败的项目可重新分析。
+            清除本图库所有模型、常规特征、离线 AI 向量和复评缓存，保留费用、偏好、人工分组、反馈与原决定。解码失败的项目可重新分析。
             <button :disabled="lib.busy" @click="clearing = false">保留缓存</button>
             <button :disabled="lib.busy" @click="edit('clear', [])">确认清除</button>
           </div>
@@ -97,6 +102,8 @@
         <div ref="toolbar" class="toolbar lib-stack">
           <div class="lib-row">
             <strong>跨页已选 {{ count }} 项</strong>
+            <button v-if="!blind" :disabled="lib.busy || !visiblePhotos.length || count + visiblePhotos.length > 1024"
+              title="按页面顺序追加当前展开的 JPEG 和 PNG 照片，最多跨页勾选 1024 项" @click="checkVisible">勾选本页可见照片</button>
             <button :disabled="lib.busy || !count" @click="chosen.clear()">清空勾选</button>
             <label><input v-model="blind" type="checkbox" :disabled="lib.busy" @change="chosen.clear()">盲评模式</label>
             <button :disabled="lib.busy || !comparable" @click="compare">{{ blind ? "开始盲评" : "并排比较" }}</button>
@@ -181,6 +188,8 @@ import { computed, nextTick, onMounted, ref, shallowRef } from "vue";
 import { useCatalogStore } from "../../stores/catalog";
 import { filters, keyOf, type Asset } from "../../lib/catalog";
 import type { CandidateGroup as Group } from "../../lib/vision";
+import ReviewWorkspace from "./ReviewWorkspace.vue";
+import type { ReviewSource } from "../../lib/review";
 import SemanticReview from "./SemanticReview.vue";
 import AnalysisCompare from "./AnalysisCompare.vue";
 import CatalogPhoto from "./CatalogPhoto.vue";
@@ -216,6 +225,37 @@ const pair = shallowRef<Asset[] | null>(null);
 const screen = ref<HTMLElement>();
 const toolbar = ref<HTMLElement>();
 let position = 0;
+const review = shallowRef<ReviewSource>();
+async function startReview(semantic?: Group[]) {
+  if (!result.value || review.value || blind.value || lib.busy) return;
+  const id = lib.session?.session;
+  const seq = result.value.seq;
+  const selected = [...chosen.value.values()];
+  const range = options(offset.value);
+  let candidates = semantic ?? groups.value;
+  if (selected.length && !semantic) {
+    let exact: Group[] | undefined;
+    await lib.run("核对勾选项与候选范围", async () => {
+      exact = await lib.call<Group[]>("vision_selection", { ...range, selected: selected.map(keyOf) });
+    });
+    if (!exact || id !== lib.session?.session || result.value?.seq !== seq || !screen.value) return;
+    candidates = exact;
+  }
+  position = screen.value?.scrollTop ?? 0;
+  review.value = { ...range, selected, seq, groups: candidates, semantic: !!semantic };
+  screen.value?.scrollTo(0, 0);
+}
+function backFromReview() {
+  review.value = undefined;
+  void nextTick(() => screen.value?.scrollTo(0,position));
+  void lib.run("同步复评状态", async () => {
+    await lib.refreshStats();
+    if (lib.stats?.change_seq !== result.value?.seq) {
+      await lib.load();
+      await read(offset.value);
+    }
+  });
+}
 const scope = shallowRef<Group[]>();
 function showScope() {
   return lib.run("核对跨页勾选", async () => {
@@ -271,6 +311,13 @@ const groups = computed(() => {
   return page.map(g => ({ ...g, members: [...g.members].sort((a,b) => a.asset.asset_id.localeCompare(b.asset.asset_id)) }));
 });
 
+const visiblePhotos = computed(() => groups.value.flatMap(g => displayed(g).map(m => m.asset)).filter(a =>
+  !chosen.value.has(a.asset_id) && a.state === "complete" && a.decision !== "reject" &&
+  a.members.some(m => ["photo", "still", "embedded"].includes(m.role) && /\.(jpe?g|png)$/i.test(m.name))));
+function checkVisible() {
+  if (count.value + visiblePhotos.value.length > 1024) return;
+  for (const asset of visiblePhotos.value) chosen.value.set(asset.asset_id, asset);
+}
 function toggle(asset: Asset) {
   if (chosen.value.has(asset.asset_id)) chosen.value.delete(asset.asset_id);
   else if (count.value < 1024) chosen.value.set(asset.asset_id, asset);

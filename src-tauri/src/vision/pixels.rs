@@ -81,7 +81,7 @@ fn output_size(w: u32, h: u32) -> Result<(u32, u32)> {
     Ok((w * 256 / short, h * 256 / short))
 }
 
-fn srgb(img: DynamicImage, icc: Option<&[u8]>) -> Result<RgbImage> {
+pub(super) fn srgb(img: DynamicImage, icc: Option<&[u8]>) -> Result<RgbImage> {
     if !img.color().has_alpha() && icc.is_none() {
         return Ok(img.into_rgb8());
     }

@@ -274,6 +274,14 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
                 (edit.action == "clear").then(|| local_vision::clear(cat)),
             ))
         })?;
+        if edit.action != "resume" {
+            let mut registry = state()?;
+            registry.session(req)?;
+            review::invalidate(
+                registry.current.as_mut().context("请重新打开图库")?,
+                edit.action == "clear",
+            )?;
+        }
         if let Some(data) = purge {
             data.and_then(local_vision::purge)
                 .context("已使旧缓存失效，磁盘清理未完成")?;

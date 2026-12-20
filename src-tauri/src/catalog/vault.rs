@@ -33,9 +33,15 @@ mod platform {
         core::{HSTRING, PCWSTR, PWSTR},
         Win32::Security::Credentials::*,
     };
-    pub(super) fn discard(target: &str) {
-        // Only a newly generated, unsaved binding can reach this cleanup.
-        let _ = unsafe { CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, None) };
+    pub(super) fn delete(target: &str) -> Result<()> {
+        use windows::Win32::Foundation::ERROR_NOT_FOUND;
+        // SAFETY: the target was constructed natively for this purpose and lives
+        // through the synchronous call. A previous deletion may already have won.
+        match unsafe { CredDeleteW(&HSTRING::from(target), CRED_TYPE_GENERIC, None) } {
+            Ok(()) => Ok(()),
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
+            Err(_) => anyhow::bail!("系统凭据删除未完成，请重试清理"),
+        }
     }
     pub(super) fn ask(title: &str, message: &str) -> Result<Login> {
         let title = HSTRING::from(title);
@@ -138,7 +144,9 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::*;
-    pub(super) fn discard(_target: &str) {}
+    pub(super) fn delete(_target: &str) -> Result<()> {
+        anyhow::bail!("需要 Windows 凭据管理器")
+    }
     pub(super) fn ask(_title: &str, _message: &str) -> Result<Login> {
         anyhow::bail!("需要 Windows 凭据管理器")
     }
@@ -159,7 +167,7 @@ pub(super) struct Pending(Vec<String>);
 impl Drop for Pending {
     fn drop(&mut self) {
         for name in &self.0 {
-            platform::discard(name);
+            let _ = platform::delete(name);
         }
     }
 }
@@ -186,6 +194,57 @@ impl Pending {
 }
 pub(super) fn load(purpose: &str, library: &str, location: &str, reference: &str) -> Result<Login> {
     platform::get(&target(purpose, library, location, reference)?)
+}
+
+const REVIEW_PURPOSE: &str = "deepseek-vision";
+const REVIEW_SITE: &str = crate::vision::deepseek::URL;
+
+/// Never expose an entered account name to the webview, even as an alias.
+pub(super) fn prompt_deepseek() -> Result<Login> {
+    let mut login=prompt("Muffin Tidy · DeepSeek 静态复评",
+        "用户名填 DeepSeek，密码填专用 API Key。本步骤不发送图片。确认复评后图片会发往 api.deepseek.com，可能留存并计费。")?;
+    ensure!(
+        login.user.eq_ignore_ascii_case("DeepSeek"),
+        "用户名请填 DeepSeek"
+    );
+    login.user = "DeepSeek".into();
+    crate::vision::deepseek::check_key(&login.password)?;
+    Ok(login)
+}
+
+impl Pending {
+    /// Always stage a fresh random reference. Only after committing its
+    /// binding may the caller delete the superseded, already revoked entry.
+    pub(super) fn store_deepseek(
+        &mut self,
+        library: &str,
+        reference: &str,
+        login: &Login,
+    ) -> Result<()> {
+        crate::vision::deepseek::check_key(&login.password)?;
+        self.save(REVIEW_PURPOSE, library, REVIEW_SITE, reference, login)
+    }
+}
+
+pub(super) fn load_deepseek(library: &str, reference: &str) -> Result<Login> {
+    let login = load(REVIEW_PURPOSE, library, REVIEW_SITE, reference)?;
+    crate::vision::deepseek::check_key(&login.password)?;
+    Ok(login)
+}
+
+/// The reference is taken from the native pending-cleanup record, never IPC.
+pub(super) fn delete_deepseek(library: &str, reference: &str) -> Result<()> {
+    platform::delete(&target(REVIEW_PURPOSE, library, REVIEW_SITE, reference)?)
+}
+
+#[test]
+fn review_rotation_isolated_from_publication() {
+    let key = |purpose, lib, version| target(purpose, lib, REVIEW_SITE, version).unwrap();
+    let first = key(REVIEW_PURPOSE, "lib", "v1");
+    assert_ne!(first, key(REVIEW_PURPOSE, "lib", "v2"));
+    assert_ne!(first, key(REVIEW_PURPOSE, "other", "v1"));
+    assert_ne!(first, key("publish", "lib", "v1"));
+    assert!(delete_deepseek("lib", "../not-a-reference").is_err());
 }
 
 #[test]

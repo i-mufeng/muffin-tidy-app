@@ -18,7 +18,7 @@ static CACHE: OnceLock<PathBuf> = OnceLock::new();
 pub(super) fn set_cache(root: PathBuf) {
     let _ = CACHE.set(root);
 }
-fn cache_root(c: &Catalog) -> Result<PathBuf> {
+pub(super) fn cache_root(c: &Catalog) -> Result<PathBuf> {
     let root = CACHE.get().context("应用缓存目录不可用")?;
     let path = tidy_core::paths::resolve(root)?;
     ensure!(

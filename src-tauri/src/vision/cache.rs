@@ -171,8 +171,14 @@ fn protect(dir: &Path) -> Result<()> {
 }
 
 fn database_path(root: &Path) -> Result<PathBuf> {
+    scoped_path(root, FOLDER)
+}
+pub(crate) fn review_path(root: &Path) -> Result<PathBuf> {
+    scoped_path(root, "review-v1")
+}
+fn scoped_path(root: &Path, folder: &str) -> Result<PathBuf> {
     fs::create_dir_all(root)?;
-    let dir = dunce::canonicalize(root)?.join(FOLDER);
+    let dir = dunce::canonicalize(root)?.join(folder);
     match fs::create_dir(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
         r => r?,

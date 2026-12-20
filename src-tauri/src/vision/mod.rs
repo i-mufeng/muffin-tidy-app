@@ -2,6 +2,8 @@
 #[cfg(test)]
 mod bench;
 pub(crate) mod cache;
+pub(crate) mod deepseek;
+pub(crate) mod derivative;
 pub(crate) mod encoder;
 pub(crate) mod pixels;
 #[cfg(test)]
@@ -51,7 +53,12 @@ pub(crate) fn throttle_model(live: &impl Fn() -> bool) -> Result<()> {
 fn verified(path: &Path, sha: &str, max: u64) -> Result<File> {
     verified_live(path, sha, max, &|| true)
 }
-fn verified_live(path: &Path, sha: &str, max: u64, live: &impl Fn() -> bool) -> Result<File> {
+pub(crate) fn verified_live(
+    path: &Path,
+    sha: &str,
+    max: u64,
+    live: &impl Fn() -> bool,
+) -> Result<File> {
     let info = path.symlink_metadata()?;
     ensure!(
         info.is_file() && info.len() > 0 && info.len() <= max,

@@ -5,6 +5,7 @@ mod inbox;
 mod local_vision;
 pub(crate) mod motion;
 mod protection;
+pub(crate) mod review;
 #[cfg(test)]
 mod tests;
 mod vault;
@@ -60,6 +61,7 @@ struct Session {
     playback: VecDeque<Arc<motion::Playback>>,
     blind: analysis::BlindPreviews,
     vision: local_vision::Config,
+    review: review::Review,
 }
 struct FrozenEdits {
     generation: u64,
@@ -67,6 +69,8 @@ struct FrozenEdits {
     fingerprint: Vec<u8>,
     edits: Vec<Edit>,
 }
+#[cfg(test)]
+static REGISTRY_TEST: Mutex<()> = Mutex::new(());
 static STATE: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 struct Active {
     session: String,
@@ -351,6 +355,7 @@ impl Registry {
             playback: VecDeque::new(),
             blind: Default::default(),
             vision: Default::default(),
+            review: Default::default(),
         });
         Ok(info)
     }
@@ -383,6 +388,9 @@ impl Registry {
                 self.session(req)?.protecting.is_empty(),
                 "正在核验备份，请在完成后关闭图库"
             );
+            if let Some(s) = self.current.as_mut() {
+                review::shutdown(s)?;
+            }
             self.current = None;
             self.grants.clear();
             return Ok(Value::Null);
@@ -577,7 +585,12 @@ fn preview_path(registry: &Registry, req: &Value) -> Result<PathBuf> {
     cat.file_path(&member.file_id)
 }
 
-fn dispatch(app: tauri::AppHandle, req: Value, pending: Option<Progress>) -> Result<Value> {
+fn dispatch(
+    app: tauri::AppHandle,
+    req: Value,
+    pending: Option<Progress>,
+    gate: Option<Arc<review::Gate>>,
+) -> Result<Value> {
     let notify = |n: u64| {
         let _ = app.emit(
             "catalog-progress",
@@ -585,6 +598,7 @@ fn dispatch(app: tauri::AppHandle, req: Value, pending: Option<Progress>) -> Res
         );
     };
     match field(&req, "action")? {
+        name if name.starts_with("review_") => review::handle(&req, name, gate),
         name @ ("vision_status" | "vision_disconnect" | "vision_configure" | "vision_analyze"
         | "trial_comparison") => local_vision::handle(&req, name, pending, notify),
         name @ ("analyze" | "analysis_edit" | "analysis_train" | "suggestions"
@@ -629,9 +643,10 @@ pub(super) async fn catalog_call(app: tauri::AppHandle, request: Value) -> Resul
     }
     // Register before the worker queue and catalog lock. A cancellation
     // arriving while the previous operation finishes must reach this call.
+    let gate = review::queued(&request);
     let pending = Progress::pending_publish(&request).map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        dispatch(app, request, pending).map_err(|e| format!("{e:#}"))
+        dispatch(app, request, pending, gate).map_err(|e| format!("{e:#}"))
     })
     .await
     .map_err(|e| e.to_string())?

@@ -43,6 +43,9 @@
     <CatalogInbox v-else-if="lib.panel === 'inbox'" />
     <CatalogTrials v-else-if="lib.panel === 'trials'" />
     <CatalogAnalysis v-else-if="lib.panel === 'analysis'" />
+    <section v-else-if="lib.panel === 'review'" class="lib-screen">
+      <ReviewWorkspace :source="settings" setup-only @back="lib.panel = 'browse'" />
+    </section>
     <CatalogPublish v-else-if="lib.panel === 'publish'" />
     <CatalogProtection v-else-if="lib.panel === 'protection'" />
     <CatalogMerge v-else />
@@ -59,6 +62,8 @@ import CatalogIntake from "../components/catalog/CatalogIntake.vue";
 import CatalogExport from "../components/catalog/CatalogExport.vue";
 import CatalogBackup from "../components/catalog/CatalogBackup.vue";
 import CatalogTrials from "../components/catalog/CatalogTrials.vue";
+import ReviewWorkspace from "../components/catalog/ReviewWorkspace.vue";
+import type { ReviewSource } from "../lib/review";
 import CatalogAnalysis from "../components/catalog/CatalogAnalysis.vue";
 import CatalogInbox from "../components/catalog/CatalogInbox.vue";
 import CatalogPublish from "../components/catalog/CatalogPublish.vue";
@@ -67,10 +72,14 @@ import CatalogMerge from "../components/catalog/CatalogMerge.vue";
 import "../components/catalog/catalog.css";
 
 const lib = useCatalogStore();
+const settings = computed<ReviewSource>(() => ({
+  seq: lib.stats?.change_seq ?? 0, query: { ...lib.query(), seq: undefined, focus_id: null },
+  profile: "cpu", groups: [], selected: [], semantic: false,
+}));
 const tabs = computed(() => [
   { id: "browse", label: "浏览照片" }, { id: "intake", label: lib.workset ? "迁入工作集" : "接收原件" },
   { id: "inbox", label: "无线收件箱" }, { id: "trials", label: "全组盲评" }, { id: "analysis", label: "相似与评分" },
-  { id: "export", label: "本地导出" },
+  { id: "review", label: "复评设置" }, { id: "export", label: "本地导出" },
   { id: "publish", label: "发布到 Immich" }, { id: "backup", label: "备份与核验" },
   { id: "protection", label: "自动保护" },
 ] as const);
