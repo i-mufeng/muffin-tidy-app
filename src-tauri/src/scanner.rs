@@ -462,6 +462,22 @@ fn pair_live_photos(
 
 // 文件属性可读并不表示内容可读（例如 Windows 独占锁）。同一文件的 EXIF、XMP
 // 和视频元数据复用一个只读句柄。保留无元数据的普通媒体，明确上报 I/O 错误。
+pub(crate) fn camera_label(path: &Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let kind = if VDO_EXTS.contains(&ext.as_str()) {
+        MediaType::Vdo
+    } else {
+        MediaType::Img
+    };
+    let (metadata, _, _) = read_metadata(path, &ext, &kind).ok()?;
+    let tags = metadata.exif_info;
+    Some(format!(
+        "{} {}",
+        tags.get("品牌").map(String::as_str).unwrap_or(""),
+        tags.get("型号")?
+    ))
+}
+
 fn read_metadata(
     path: &Path,
     ext: &str,

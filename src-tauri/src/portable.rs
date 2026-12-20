@@ -9,6 +9,8 @@
 
 use serde::Serialize;
 use tauri::ipc::Channel;
+mod stream;
+pub(crate) use stream::handle;
 
 #[derive(Debug, Serialize)]
 pub struct PortableEntry {
@@ -668,7 +670,7 @@ mod imp {
         Sha256::digest(handle.as_bytes()).into()
     }
 
-    unsafe fn item_from_handle(handle: &str) -> Result<IShellItem> {
+    pub(super) unsafe fn item_from_handle(handle: &str) -> Result<IShellItem> {
         if handle.len() > 131072 {
             return Err(anyhow!("句柄过长"));
         }
@@ -718,7 +720,11 @@ mod imp {
     }
 
     pub fn browse(parent_id: Option<String>) -> Result<Vec<PortableEntry>> {
-        run_sta(move || unsafe {
+        run_sta(move || children(parent_id.as_deref(), false))
+    }
+
+    pub(super) fn children(parent_id: Option<&str>, exact: bool) -> Result<Vec<PortableEntry>> {
+        unsafe {
             let (parent, devices_only): (IShellItem, bool) = match &parent_id {
                 None => (
                     SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None)?,
@@ -746,7 +752,13 @@ mod imp {
                 }
                 let id = item_to_handle(&item)?;
                 out.push(PortableEntry {
-                    name: display_name(&item, SIGDN_NORMALDISPLAY),
+                    name: if exact && !devices_only {
+                        super::stream::original_name(&item)
+                            .or_else(|| is_folder.then(|| display_name(&item, SIGDN_NORMALDISPLAY)))
+                            .ok_or_else(|| anyhow!("无法核实设备文件原名，请先手工复制"))?
+                    } else {
+                        display_name(&item, SIGDN_NORMALDISPLAY)
+                    },
                     id,
                     is_folder,
                     is_filesystem,
@@ -757,7 +769,7 @@ mod imp {
                 .map_err(|_| anyhow!("设备列表不可用"))?;
             issued.extend(out.iter().map(|e| digest(&e.id)));
             Ok(out)
-        })
+        }
     }
 
     pub fn run_import(

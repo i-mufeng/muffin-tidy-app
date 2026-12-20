@@ -1,18 +1,21 @@
 //! Native directory grants, one writer session, and an isolated bridge to the temporary workspace.
+mod analysis;
+mod immich;
+mod inbox;
+mod protection;
 #[cfg(test)]
 mod tests;
+mod vault;
 use crate::{base64_jpeg, portable, thumb, ImagePermit, MEDIA};
 use anyhow::{bail, ensure, Context, Result};
+pub(crate) use protection::start_scheduler;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, to_value, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, LazyLock, Mutex,
-    },
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use tauri::Emitter;
@@ -21,6 +24,7 @@ use tidy_catalog::{
     decisions::{Change, Edit, Proposal, Revision},
     directory_identity, id,
     intake::InventoryOptions,
+    publish::Revocation,
     Catalog,
 };
 use tidy_core::{paths::independent, staging::hash_path};
@@ -41,6 +45,7 @@ struct Session {
     catalog: Catalog,
     edits: HashMap<String, FrozenEdits>,
     exports: HashMap<String, String>,
+    protecting: std::collections::HashSet<String>,
 }
 struct FrozenEdits {
     generation: u64,
@@ -52,14 +57,14 @@ static STATE: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 struct Active {
     session: String,
     operation: String,
-    cancelled: Arc<AtomicBool>,
+    cancelled: Arc<OnceLock<Revocation>>,
 }
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 
-struct Progress(Arc<AtomicBool>);
+struct Progress(Arc<OnceLock<Revocation>>);
 impl Progress {
     fn begin(session: &str, operation: &str) -> Self {
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(OnceLock::new());
         *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active {
             session: session.into(),
             operation: operation.into(),
@@ -68,7 +73,7 @@ impl Progress {
         Self(flag)
     }
     fn live(&self) -> bool {
-        !self.0.load(Ordering::Acquire)
+        self.0.get().is_none()
     }
 }
 impl Drop for Progress {
@@ -84,14 +89,20 @@ impl Drop for Progress {
 }
 
 #[tauri::command]
-pub(super) fn catalog_cancel(session: String, operation_id: String) -> Result<(), String> {
+pub(super) fn catalog_cancel(
+    session: String,
+    operation_id: String,
+    item_id: Option<String>,
+) -> Result<(), String> {
     if let Some(active) = ACTIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .filter(|p| p.session == session && p.operation == operation_id)
     {
-        active.cancelled.store(true, Ordering::Release);
+        let _ = active
+            .cancelled
+            .set(item_id.map_or(Revocation::Plan, Revocation::Item));
         return Ok(());
     }
     Err("该操作未开始或已结束".into())
@@ -284,11 +295,12 @@ impl Registry {
             catalog: cat,
             edits: HashMap::new(),
             exports: HashMap::new(),
+            protecting: Default::default(),
         });
         Ok(info)
     }
 
-    fn handle(&mut self, req: &Value, emit: impl Fn(u64)) -> Result<Value> {
+    fn handle(&mut self, req: &Value, emit: impl Fn(u64) + Sync) -> Result<Value> {
         let action = field(req, "action")?;
         match action {
             "open" | "restore" => return self.start(action, req),
@@ -301,7 +313,14 @@ impl Registry {
             _ => {}
         }
         self.session(req)?;
+        if matches!(action, "inbox_list" | "receive_batch") {
+            return inbox::handle(self, req, action, emit);
+        }
         if action == "close" {
+            ensure!(
+                self.session(req)?.protecting.is_empty(),
+                "正在核验备份，请在完成后关闭图库"
+            );
             self.current = None;
             self.grants.clear();
             return Ok(Value::Null);
@@ -320,6 +339,10 @@ impl Registry {
         let cat = &mut session.catalog;
         cat.check_roots()?;
         let response = match action {
+            "portable_browse" | "portable_receive" | "portable_history" => {
+                let control = Progress::begin(&session.token, op()?);
+                portable::handle(cat, req, || !control.live(), &emit)?
+            }
             "stats" => to_value(cat.stats()?)?,
             "batches" => to_value(cat.batches()?)?,
             "items" => {
@@ -474,13 +497,32 @@ fn preview_path(registry: &Registry, req: &Value) -> Result<PathBuf> {
     let member = asset
         .members
         .iter()
-        .find(|m| !matches!(m.role.as_str(), "sidecar" | "other"))
+        .find(|m| {
+            if req["action"] == "analysis_crop" {
+                asset.state == "complete"
+                    && matches!(m.role.as_str(), "photo" | "still" | "embedded" | "raw")
+            } else {
+                !matches!(m.role.as_str(), "sidecar" | "other")
+            }
+        })
         .context("没有可预览的主文件")?;
     cat.file_path(&member.file_id)
 }
 
 fn dispatch(app: tauri::AppHandle, req: Value) -> Result<Value> {
+    let notify = |n: u64| {
+        let _ = app.emit(
+            "catalog-progress",
+            json!({"session":req["session"],"operation_id":req["operation_id"],"current":n}),
+        );
+    };
     match field(&req, "action")? {
+        name @ ("analyze" | "analysis_edit" | "analysis_train" | "suggestions"
+        | "analysis_crop") => analysis::handle(&req, name, notify),
+        name if name.starts_with("protect_") => protection::handle(&req, name),
+        name if name.starts_with("publish_") || name == "publications" => {
+            immich::handle(&mut *state()?, &req, name)
+        }
         "pick" => {
             let Some(folder) = app.dialog().file().blocking_pick_folder() else {
                 return Ok(Value::Null);
@@ -503,12 +545,7 @@ fn dispatch(app: tauri::AppHandle, req: Value) -> Result<Value> {
             );
             Ok(Value::String(base64_jpeg(image)))
         }
-        _ => state()?.handle(&req, |n| {
-            let _ = app.emit(
-                "catalog-progress",
-                json!({"session":req["session"],"operation_id":req["operation_id"],"current":n}),
-            );
-        }),
+        _ => state()?.handle(&req, notify),
     }
 }
 

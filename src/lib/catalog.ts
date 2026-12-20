@@ -53,8 +53,8 @@ export interface Progress { session: string; operation_id: string; current: numb
 export function catalogCall<T>(action: string, args: Record<string, unknown> = {}, session?: string): Promise<T> {
   return invoke<T>("catalog_call", { request: { ...args, action, session } });
 }
-export function cancelCatalog(session: string, operationId: string) {
-  return invoke<void>("catalog_cancel", { session, operationId });
+export function cancelCatalog(session: string, operationId: string, itemId?: string) {
+  return invoke<void>("catalog_cancel", { session, operationId, itemId });
 }
 export function onProgress(update: (progress: Progress) => void): Promise<UnlistenFn> {
   return listen<Progress>("catalog-progress", event => update(event.payload));

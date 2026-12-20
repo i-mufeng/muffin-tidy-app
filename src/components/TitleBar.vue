@@ -207,16 +207,19 @@ onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   if (!win) return;
   listeners.push(await win.onCloseRequested(async (event) => {
-    if (library.active) {
-      if (library.busy) {
-        event.preventDefault();
-        library.notice = "请先等待当前操作完成或重试尚未保存的决定。";
-        return;
-      }
-      await library.saveView();
+    if (library.active && library.busy) {
+      event.preventDefault();
+      library.notice = "请先等待当前操作完成或重试尚未保存的决定。";
+      return;
     }
-    if (!await canDiscard() || store.transferring) event.preventDefault();
-    if (library.active && library.busy) event.preventDefault();
+    if (!await canDiscard() || store.transferring) {
+      event.preventDefault();
+      return;
+    }
+    // A scheduled verification can be running without any foreground task.
+    // The native session is the authority for whether it is safe to leave.
+    if (library.active) await library.leave();
+    if (library.active || store.transferring) event.preventDefault();
   }));
   await refreshMax();
   listeners.push(await win.onResized(refreshMax));

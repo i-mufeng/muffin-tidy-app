@@ -8,7 +8,7 @@ import {
 
 export const PAGE_SIZE = 48;
 const initialView = (): View => ({ filter: "all", sort: "newest", offset: 0, focus_id: null });
-type Panel = "browse" | "intake" | "export" | "backup" | "merge" | "lightbox";
+type Panel = "browse" | "intake" | "export" | "backup" | "merge" | "lightbox" | "analysis" | "publish" | "protection" | "inbox";
 type Write = { operation_id: string; changes: Change[] } | { operation_id: string; original_id: string };
 interface Checked extends AssetKey { name: string; members: Asset["members"]; state: string }
 
@@ -73,7 +73,7 @@ export const useCatalogStore = defineStore("catalog", () => {
       }
     }
   }
-  async function intake<T>(action: "inventory" | "import", args: Record<string, unknown>) {
+  async function intake<T>(action: "inventory" | "import" | "analyze" | "receive_batch" | "portable_receive" | "portable_browse", args: Record<string, unknown>) {
     if (cancellable.value || !task.value) throw new Error("正在处理其他任务");
     cancellable.value = crypto.randomUUID();
     try { return await call<T>(action, { ...args, operation_id: cancellable.value }); }

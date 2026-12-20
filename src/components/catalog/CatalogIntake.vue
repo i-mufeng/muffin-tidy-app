@@ -16,6 +16,8 @@
         </div>
       </div>
 
+      <CatalogPortable v-if="!lib.workset" :update="update" />
+
       <div v-if="inventory" class="lib-box lib-stack">
         <h2>盘点结果</h2>
         <p v-if="!inventory.enumeration_complete" class="lib-warning">枚举未完成，以下仅统计已发现的项目。未读到的子目录和文件数量未知。</p>
@@ -72,7 +74,10 @@
             第 {{ offset / limit + 1 }} 页
             <button :disabled="lib.busy || items.length <= limit" @click="turn(offset + limit)">下一页</button>
           </div>
-          <p v-if="lib.workset && !lib.worksetBatches.has(batch.batch_id) && batch.pending" class="lib-muted">
+          <p v-if="specialSource && (batch.pending || batch.errors || batch.state !== 'succeeded')" class="lib-muted">
+            请在「{{ specialSource }}」重新核对设备和接收记录，无法通过普通来源目录继续。
+          </p>
+          <p v-else-if="lib.workset && !lib.worksetBatches.has(batch.batch_id) && batch.pending" class="lib-muted">
             这是历史批次。请先返回并从首页进入本地图库，手动选择原来源目录后继续。
           </p>
           <div v-if="canImport" class="lib-stack">
@@ -106,13 +111,17 @@ import { useCatalogStore } from "../../stores/catalog";
 import { roleNames, sizeText, stateNames, type Batch, type Folder, type Inventory, type Proposal, type SourceItem } from "../../lib/catalog";
 import FolderField from "./FolderField.vue";
 import CatalogMapping from "./CatalogMapping.vue";
+import CatalogPortable from "./CatalogPortable.vue";
 const lib = useCatalogStore();
 const source = ref<Folder | null>(null);
 const hidden = ref(false);
 const unknown = ref(false);
 const inventory = shallowRef<Inventory | null>(null);
-const batches = shallowRef<Batch[]>([]);
-const batch = shallowRef<Batch | null>(null);
+type IntakeBatch = Batch & { origin?: string };
+const batches = shallowRef<IntakeBatch[]>([]);
+const batch = shallowRef<IntakeBatch | null>(null);
+const specialSource = computed(() => batch.value?.origin === "portable" ? "手机分批接收"
+  : batch.value?.origin === "inbox" ? "无线收件箱" : "");
 const items = shallowRef<SourceItem[]>([]);
 const offset = ref(0);
 const limit = 50;
@@ -123,7 +132,7 @@ const complete = computed(() => batch.value?.state === "succeeded" && batch.valu
   !batch.value.errors && !batch.value.pending);
 const canImport = computed(() => {
   const current = batch.value;
-  if (!current || !["ready", "running", "blocked", "partial", "cancelled", "failed"].includes(current.state)) return false;
+  if (!current || specialSource.value || !["ready", "running", "blocked", "partial", "cancelled", "failed"].includes(current.state)) return false;
   if (lib.workset && !lib.worksetBatches.has(current.batch_id)) return false;
   if (current.state === "cancelled" && !current.enumeration_complete && !current.copied && !current.reused) return false;
   if (inventory.value && (!inventory.value.space_ok || !inventory.value.candidates || current.state === "cancelled")) return false;
@@ -153,7 +162,7 @@ function selectBatch(event: Event) {
 }
 function turn(start: number) { return lib.run("读取明细", () => readItems(start)); }
 async function records(id?: string) {
-  batches.value = await lib.call<Batch[]>("batches");
+  batches.value = await lib.call<IntakeBatch[]>("batches");
   await show(id);
 }
 function refresh() { return lib.run("读取记录", () => records(batch.value?.batch_id)); }

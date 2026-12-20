@@ -129,36 +129,53 @@ fn get_jpeg_at_size(path: &Path, max_size: u32) -> Result<Vec<u8>> {
 }
 
 fn generate_jpeg(path: &Path, max_size: u32) -> Result<Vec<u8>> {
+    encode_resized(decode_media(path, max_size, false)?, max_size)
+}
+
+// Keep analysis and comparison on the same bounded, oriented decode path.
+// Never turn a missing codec or a placeholder into a ranking signal.
+pub(crate) fn decode_original(path: &Path, max_size: u32) -> Result<DynamicImage> {
+    decode_media(path, max_size, true)
+}
+
+fn decode_media(path: &Path, max_size: u32, require_oriented_still: bool) -> Result<DynamicImage> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_lowercase())
         .unwrap_or_default();
 
+    anyhow::ensure!(
+        !require_oriented_still || !crate::scanner::VDO_EXTS.contains(&ext.as_str()),
+        "视频预览不能用于原图比较"
+    );
     let mut input = BufReader::new(std::fs::File::open(path)?);
     // JPEG 可能附带任意长度的动态视频。先按文件头分流，失败时禁止回退到整文件读取。
     if input.fill_buf()?.starts_with(&[0xff, 0xd8]) {
-        return encode_resized(decode_jpeg_scaled(input, max_size)?, max_size);
+        return decode_jpeg_scaled(input, max_size);
     }
 
     // 视频：Windows Shell 缩略图提供程序提取代表帧（资源管理器同款机制）
     #[cfg(windows)]
     if crate::scanner::VDO_EXTS.contains(&ext.as_str()) {
-        return encode_resized(decode_video_frame_with_shell(path, max_size)?, max_size);
+        return decode_video_frame_with_shell(path, max_size);
     }
 
     // 通用格式（PNG、WebP、GIF、TIFF、BMP）。
     if !NEEDS_WIC.contains(&ext.as_str()) {
         if let Ok(img) = decode_image_bounded(input) {
-            return encode_resized(img, max_size);
+            return Ok(img);
         }
     }
 
     // Windows WIC — HEIC / RAW，及任何已安装编解码器的格式
+    // A WIC codec may already apply its container rotation. Without verifiable
+    // orientation, keep the normal preview but skip scoring and preference edits.
+    anyhow::ensure!(!require_oriented_still, "无法确认原图方向，仅支持普通预览");
     #[cfg(windows)]
     {
         if let Ok(img) = decode_with_wic(path, max_size) {
-            return encode_resized(img, max_size);
+            return Ok(img);
         }
     }
 
@@ -220,7 +237,7 @@ fn decode_jpeg_scaled(input: impl Read, max_size: u32) -> Result<DynamicImage> {
     Ok(img)
 }
 
-fn encode_resized(img: DynamicImage, max_size: u32) -> Result<Vec<u8>> {
+pub(crate) fn encode_resized(img: DynamicImage, max_size: u32) -> Result<Vec<u8>> {
     // 解码侧已降采样，这里只是精修到目标边长（小图缩放，开销很低）
     let thumb = if img.width() > max_size || img.height() > max_size {
         img.thumbnail(max_size, max_size)

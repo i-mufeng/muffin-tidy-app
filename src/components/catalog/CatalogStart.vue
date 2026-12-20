@@ -12,6 +12,7 @@
           :aria-pressed="mode === id" @click="mode = id">{{ title }}</button>
       </div>
       <CatalogBackup v-if="mode === 'verify'" offline />
+      <CatalogProtection v-else-if="mode === 'extract'" offline />
       <div v-else class="lib-box lib-stack" :key="mode">
         <template v-if="mode === 'restore'">
           <h2>从已保存的引导资料恢复</h2>
@@ -41,8 +42,9 @@ import type { Folder } from "../../lib/catalog";
 import { useCatalogStore } from "../../stores/catalog";
 import FolderField from "./FolderField.vue";
 import CatalogBackup from "./CatalogBackup.vue";
+import CatalogProtection from "./CatalogProtection.vue";
 const lib = useCatalogStore();
-const titles = { open: "打开已有图库", create: "新建图库", verify: "脱机核验", restore: "从快照恢复" };
+const titles = { open: "打开已有图库", create: "新建图库", verify: "脱机核验", restore: "从快照恢复", extract: "从仓库提取" };
 const mode = ref<keyof typeof titles>("open");
 const root = ref<Folder | null>(null);
 const media = ref<Folder | null>(null);

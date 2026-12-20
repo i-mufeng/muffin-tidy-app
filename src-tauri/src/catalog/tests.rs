@@ -9,6 +9,29 @@ impl Registry {
 }
 
 #[test]
+fn background_verification_blocks_session_close_until_receipt() -> Result<()> {
+    let root = tempdir()?;
+    let media = tempdir()?;
+    let mut reg = Registry::default();
+    let index = reg.grant(root.path())?;
+    let originals = reg.grant(media.path())?;
+    let opened = reg.call(
+        json!({"action":"open","create":true,"root":index["token"],"media":originals["token"]}),
+    )?;
+    let close = json!({"action":"close","session":opened["session"]});
+    reg.current
+        .as_mut()
+        .unwrap()
+        .protecting
+        .insert("scheduled".into());
+    assert!(reg.call(close.clone()).is_err());
+    reg.current.as_mut().unwrap().protecting.clear();
+    reg.call(close)?;
+    assert!(reg.current.is_none());
+    Ok(())
+}
+
+#[test]
 fn local_handoff_and_workspace_decisions_require_matching_grants() -> Result<()> {
     let index_root = tempdir()?;
     let media = tempdir()?;
@@ -96,9 +119,10 @@ fn local_handoff_and_workspace_decisions_require_matching_grants() -> Result<()>
     assert!(r.call(json!({"action":"commit_export","operation_id":"send","session":other["session"],"plan_id":plan["plan_id"],"digest":plan["digest"]})).is_err());
     assert_eq!(fs::read_dir(export.path())?.count(), 0);
     let progress = Progress::begin("a", "second");
-    assert!(catalog_cancel("a".into(), "first".into()).is_err());
+    assert!(catalog_cancel("a".into(), "first".into(), None).is_err());
     assert!(progress.live());
-    catalog_cancel("a".into(), "second".into()).map_err(anyhow::Error::msg)?;
+    catalog_cancel("a".into(), "second".into(), Some("only".into())).map_err(anyhow::Error::msg)?;
+    assert!(matches!(progress.0.get(),Some(Revocation::Item(id)) if id=="only"));
     assert!(!progress.live());
     Ok(())
 }
