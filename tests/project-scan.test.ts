@@ -385,6 +385,35 @@ describe("edits across split and reassembled Live Photos", () => {
     expect(store.files.map(f => f.status)).toEqual(["normal", "normal", "normal"]);
   });
 
+  test("G06: rejected pair refresh retains selection, undo during regroup belongs to the original members", async () => {
+    const store = useProjectStore();
+    await present(store, [pair, other]);
+    store.toggleMark(0);
+    const locked = store.refreshDirectory();
+    lastCall("scan_directory").reject("实况照片配对成员不可读，已保留上次清单");
+    await expect(locked).rejects.toBe("实况照片配对成员不可读，已保留上次清单");
+    expect(store.markedFiles.map(file => file.videoPath)).toEqual([clip.source_path]);
+    expect(store.partialMarks).toBe(0);
+    expect(calls.some(call => call.command === "commit_scan")).toBe(false);
+
+    // The next scan can finish after the user's undo and in a different order.
+    const regroup = store.refreshDirectory();
+    store.undoLast();
+    lastCall("scan_directory").resolve([other, clip, photo]);
+    expect(await regroup).toBe(true);
+    expect(store.markedFiles).toHaveLength(0);
+    store.toggleMark(2);
+    await present(store, [other, pair]);
+    expect(store.markedFiles).toHaveLength(0);
+    expect(store.partialMarks).toBe(1);
+    store.toggleMark(1);
+    expect(store.markedFiles.map(file => file.sourcePath)).toEqual([photo.source_path]);
+    expect(store.markedFiles[0].videoPath).toBe(clip.source_path);
+    store.undoLast();
+    expect(store.markedFiles).toHaveLength(0);
+    expect(store.partialMarks).toBe(1);
+  });
+
   for (const [hidden, visible] of [[clip, photo], [photo, clip]]) {
     test("undo cannot cross a more recent removal of locked " + hidden.source_path, async () => {
       const store = useProjectStore();

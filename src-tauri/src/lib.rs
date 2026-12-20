@@ -1,4 +1,6 @@
 mod export;
+#[cfg(test)]
+mod library_contract;
 mod livephoto;
 mod portable;
 mod scanner;

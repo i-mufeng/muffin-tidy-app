@@ -37,6 +37,9 @@ quick-xml = "0.42.0"
 tempfile = "3.27"
 http-range = "0.1.5"
 
+[dev-dependencies]
+tidy-fixtures = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "615cab415df3930e28d31b6684154a6aadcb84ad" }
+
 # Windows: WIC for HEIC / RAW decoding, Shell thumbnail for video first-frame
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62.2"

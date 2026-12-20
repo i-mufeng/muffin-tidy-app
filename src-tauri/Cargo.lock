@@ -2322,6 +2322,7 @@ dependencies = [
  "tauri-plugin-fs",
  "tauri-plugin-opener",
  "tempfile",
+ "tidy-fixtures",
  "urlencoding",
  "walkdir",
  "windows 0.62.2",
@@ -4077,6 +4078,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.6",
+]
+
+[[package]]
+name = "tidy-fixtures"
+version = "1.0.0"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=615cab415df3930e28d31b6684154a6aadcb84ad#615cab415df3930e28d31b6684154a6aadcb84ad"
+dependencies = [
+ "filetime",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "walkdir",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -68,7 +68,39 @@ jobs:
         run: bun run test:browser
 
       - name: Check Rust regressions
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+        env:
+          MTIDY_FIXTURE_REPORT: ${{ runner.temp }}/library-v1
+        run: |
+          $meta = cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json -Depth 100
+          if ($LASTEXITCODE) { throw "Failed to resolve locked dependencies" }
+          $fixtures = @($meta.packages | Where-Object name -eq 'tidy-fixtures')
+          if ($fixtures.Count -ne 1 -or $fixtures[0].source -notmatch '^git\+https://github\.com/i-mufeng/muffin-tidy\.git\?rev=([0-9a-f]{40})#\1$') {
+            throw "Expected one fixture source pinned by full revision"
+          }
+          $fixtureRoot = Split-Path -Parent $fixtures[0].manifest_path
+          $tree = git -C $fixtureRoot rev-parse HEAD:tests/fixtures/library-v1
+          if ($LASTEXITCODE -or $tree -ne (Get-Content .github/library-v1.tree -Raw).Trim()) { throw "Unexpected library-v1 contents" }
+          New-Item -ItemType Directory -Force -Path $env:MTIDY_FIXTURE_REPORT | Out-Null
+          @{ fixtureTree=$tree; fixtureSource=$fixtures[0].source; implementation=$env:GITHUB_SHA
+             os=$env:RUNNER_OS; timezone=[TimeZoneInfo]::Local.Id; compiler=(rustc -Vv) } |
+            ConvertTo-Json | Set-Content -LiteralPath "$env:MTIDY_FIXTURE_REPORT/environment.json"
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+          if ($LASTEXITCODE) { throw "Native regressions failed" }
+          if (!(Test-Path "$env:MTIDY_FIXTURE_REPORT/G01-*.json")) { throw "Missing workspace contract results" }
+          $cliRoot = git -C $fixtureRoot rev-parse --show-toplevel
+          if ($LASTEXITCODE) { throw "Cannot locate the locked CLI checkout" }
+          cargo test --locked --manifest-path "$cliRoot/Cargo.toml" --target-dir "$env:RUNNER_TEMP/cli-target" --test library_v1
+          if ($LASTEXITCODE) { throw "CLI contract failed" }
+          ./tests/compare-library.ps1 -Reports $env:MTIDY_FIXTURE_REPORT
+
+      - name: Retain desktop compatibility reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-v1-desktop
+          path: ${{ runner.temp }}/library-v1/
+          if-no-files-found: error
+          retention-days: 7
 
       # tauri.conf.json 的 beforeBuildCommand 会执行 bun run build（类型检查和前端构建）。
       - name: Build frontend and standalone executable
