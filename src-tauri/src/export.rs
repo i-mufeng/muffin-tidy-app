@@ -5,7 +5,7 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, Datelike, Local, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Local};
 use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -786,21 +786,15 @@ fn prefix(t: &MediaType) -> &'static str {
 }
 
 fn parse_time(item: &ExportItem) -> Result<DateTime<Local>> {
-    if let Ok(dt) = NaiveDateTime::parse_from_str(&item.capture_time, "%Y-%m-%d %H:%M:%S") {
-        if let Some(dt) = Local
-            .from_local_datetime(&dt)
-            .earliest()
-            .filter(|d| (1..=9999).contains(&d.year()))
-        {
-            return Ok(dt);
-        }
+    if let Some(date) = tidy_core::time::workspace_export_time(&item.capture_time) {
+        return Ok(date);
     }
-    let modified = DateTime::<Local>::from(fs::metadata(&item.source_path)?.modified()?);
-    ensure!(
-        (1..=9999).contains(&modified.year()),
-        "文件时间超出支持范围"
-    );
-    Ok(modified)
+    tidy_core::TimeEvidence::fallback(
+        tidy_core::Policy::Workspace023,
+        &fs::metadata(&item.source_path)?,
+    )?
+    .legacy_local()
+    .context("文件时间超出支持范围")
 }
 
 #[cfg(test)]
@@ -862,6 +856,18 @@ mod tests {
         fn output(&self, stem: &str) -> PathBuf {
             self.dst.join("2024/02").join(stem)
         }
+    }
+
+    #[test]
+    fn unknown_capture_text_uses_the_source_mtime() {
+        let lib = Library::new();
+        let mut file = lib.put("source", b"contents", None);
+        file.capture_time = "Unknown".into();
+        let modified = fs::metadata(&file.source_path).unwrap().modified().unwrap();
+        assert_eq!(
+            parse_time(&file).unwrap(),
+            DateTime::<Local>::from(modified)
+        );
     }
 
     #[test]

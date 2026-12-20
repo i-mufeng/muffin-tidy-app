@@ -13,7 +13,7 @@ pub fn read_xmp_data(file: &mut File) -> std::io::Result<(bool, Option<String>)>
 #[derive(Default, Debug)]
 pub struct QuickTimeDetails {
     pub duration: Option<f64>,
-    pub creation_unix: Option<i64>,
+    pub creation: Option<tidy_core::TimeEvidence>,
     pub identifier: Option<String>,
     pub make: Option<String>,
     pub model: Option<String>,
@@ -129,9 +129,12 @@ impl Movie<'_> {
             1 if size >= 112 => (u64_at(4), u32_at(20), u64_at(24), u64::MAX),
             _ => return Ok(()),
         };
-        // QuickTime epoch 为 1904-01-01。0 和全 1 表示缺失值，禁止将溢出日期交给本地时区转换。
-        if created != 0 && created != missing && created <= 253_402_300_799 + 2_082_844_800 {
-            info.creation_unix = Some(created as i64 - 2_082_844_800);
+        if let Some(time) = tidy_core::TimeEvidence::movie_header(
+            tidy_core::Policy::Workspace023,
+            bytes[0],
+            created,
+        ) {
+            info.creation = Some(time);
         }
         if scale > 0 && duration > 0 && duration != missing {
             info.duration = Some(duration as f64 / f64::from(scale));
@@ -215,10 +218,8 @@ impl Movie<'_> {
                 b"model" => info.model = Some(value.to_owned()),
                 b"creationdate" => {
                     // 优先使用设备显式写入且带时区的拍摄日期。
-                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(value).or_else(|_| {
-                        chrono::DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f%z")
-                    }) {
-                        info.creation_unix = Some(dt.timestamp());
+                    if let Some(time) = tidy_core::TimeEvidence::quicktime_text(value) {
+                        info.creation = Some(time);
                     }
                 }
                 _ => {}

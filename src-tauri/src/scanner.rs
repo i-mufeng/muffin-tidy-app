@@ -1,11 +1,16 @@
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Datelike, Local};
+#[cfg(test)]
+use chrono::{DateTime, Local};
 use nom_exif::{ExifTag, MediaKind, MediaParser, MediaSource, TrackInfo, TrackInfoTag};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use walkdir::WalkDir;
 
 pub use tidy_core::MediaType;
+use tidy_core::{
+    time::{checked_wall, ExifDates},
+    Policy, TimeEvidence,
+};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
@@ -564,6 +569,21 @@ fn other_track_metadata(
     optional_metadata(MediaParser::new().parse_track(ms))
 }
 
+fn time_components(
+    value: nom_exif::ExifDateTime,
+) -> Option<(chrono::NaiveDateTime, Option<chrono::FixedOffset>)> {
+    match value.aware() {
+        Some(dt) => Some((checked_wall(dt)?, Some(*dt.offset()))),
+        None => Some((value.into_naive(), None)),
+    }
+}
+
+fn workspace_time(value: TimeEvidence) -> Option<String> {
+    value
+        .calendar(Policy::Workspace023)
+        .map(|date| date.format("%Y-%m-%d %H:%M:%S").to_string())
+}
+
 fn extract_video_metadata(
     path: &Path,
     ext: &str,
@@ -573,13 +593,8 @@ fn extract_video_metadata(
     if matches!(ext, "mov" | "mp4" | "m4v" | "3gp" | "3g2") {
         let movie = crate::livephoto::quicktime_details(file)?;
         meta.content_identifier = movie.identifier;
-        if let Some(date) = movie
-            .creation_unix
-            .and_then(|stamp| DateTime::from_timestamp(stamp, 0))
-            .map(|dt| dt.with_timezone(&Local))
-            .filter(|dt| (1..=9999).contains(&dt.year()))
-        {
-            meta.capture_time = date.format("%Y-%m-%d %H:%M:%S").to_string();
+        if let Some(date) = movie.creation.and_then(workspace_time) {
+            meta.capture_time = date;
         }
         for (key, value) in [("品牌", movie.make), ("型号", movie.model)] {
             if let Some(value) = value {
@@ -596,19 +611,14 @@ fn extract_video_metadata(
         .and_then(|v| v.as_u64().or_else(|| v.as_u32().map(u64::from)))
         .filter(|&value| value > 0 && value < u64::MAX)
         .map(|value| value as f64 / 1000.0);
-    if let Some(ts) = track
+    if let Some(date) = track
         .get(TrackInfoTag::CreateDate)
         .and_then(|v| v.as_datetime())
+        .and_then(time_components)
+        .and_then(|(wall, offset)| TimeEvidence::video_track(wall, offset))
+        .and_then(workspace_time)
     {
-        let utc = ts
-            .aware()
-            .map(|d| d.naive_utc())
-            .unwrap_or_else(|| ts.into_naive());
-        // QuickTime 的零时间戳指向 1904 年，不能把缺失值当作拍摄日期。
-        let local = utc.and_utc().with_timezone(&Local);
-        if utc.and_utc().timestamp() != -2_082_844_800 && (1..=9999).contains(&local.year()) {
-            meta.capture_time = local.format("%Y-%m-%d %H:%M:%S").to_string();
-        }
+        meta.capture_time = date;
     }
     for (key, tag) in [("品牌", TrackInfoTag::Make), ("型号", TrackInfoTag::Model)] {
         if let Some(value) = track.get(tag).and_then(|v| v.as_str()) {
@@ -621,13 +631,10 @@ fn extract_video_metadata(
 
 fn file_mtime_str(path: &Path) -> String {
     std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .map(|t| {
-            DateTime::<Local>::from(t)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_else(|_| "Unknown".to_string())
+        .and_then(|m| TimeEvidence::fallback(Policy::Workspace023, &m))
+        .ok()
+        .and_then(workspace_time)
+        .unwrap_or_else(|| "Unknown".to_string())
 }
 
 struct ImageMetadata {
@@ -655,23 +662,23 @@ fn extract_image_metadata(path: &Path, file: &mut std::fs::File) -> std::io::Res
     let Some(iter) = optional_metadata(MediaParser::new().parse_exif(ms))? else {
         return Ok(result);
     };
-    let mut found_original = false;
+    let mut dates = ExifDates::default();
     for entry in iter {
         let tag = entry.tag().tag();
         if matches!(
             tag,
             Some(ExifTag::DateTimeOriginal) | Some(ExifTag::CreateDate)
         ) {
-            if !found_original {
-                if let Some(dt) = entry.value().and_then(|v| v.as_datetime()) {
-                    let local = dt.into_naive();
-                    if !(1..=9999).contains(&local.year()) {
-                        continue;
-                    }
-                    result.capture_time = local.format("%Y-%m-%d %H:%M:%S").to_string();
-                    found_original = tag == Some(ExifTag::DateTimeOriginal);
-                }
-            }
+            let observed = entry
+                .value()
+                .and_then(|v| v.as_datetime())
+                .and_then(time_components)
+                .map(|(wall, offset)| TimeEvidence::exif(wall, offset));
+            dates.observe(
+                Policy::Workspace023,
+                tag == Some(ExifTag::DateTimeOriginal),
+                observed,
+            );
             continue;
         }
         if tag == Some(ExifTag::MakerNote) {
@@ -708,6 +715,9 @@ fn extract_image_metadata(path: &Path, file: &mut std::fs::File) -> std::io::Res
             result.exif_info.insert(key.to_owned(), value);
         }
     }
+    if let Some(date) = dates.best().and_then(workspace_time) {
+        result.capture_time = date;
+    }
     Ok(result)
 }
 
@@ -721,6 +731,15 @@ fn hash_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_mtime_and_extreme_offsets_do_not_invent_capture_dates() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(file_mtime_str(&root.path().join("missing.jpg")), "Unknown");
+        let east = chrono::FixedOffset::east_opt(3600).unwrap();
+        let extreme = DateTime::<chrono::Utc>::MAX_UTC.with_timezone(&east);
+        assert!(time_components(nom_exif::ExifDateTime::Aware(extreme)).is_none());
+    }
 
     #[test]
     fn scan_stops_when_cancelled() {
