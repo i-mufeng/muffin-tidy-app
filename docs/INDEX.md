@@ -12,8 +12,9 @@
 
 | 日期 | 文档 | 说明 |
 |------|------|------|
+| 2026-12-20 | [Muffin Tidy 个人影像库技术设计](./design/2026-12-19-photo-library-design.md) | 以 CLI v0.1.7、App v0.2.3 重新核对现状、数据模型、发布授权及备份恢复 |
+| 2026-12-20 | [影像库实施计划](./design/2026-12-20-photo-library-plan.md) | 跨仓对照样本、共享核心、本地可恢复图库、异地试点、精选发布、红队与回退条件 |
 | 2026-12-20 | [桌面端与 CLI 稳定性复验](./testing/2026-12-20-stability.md) | 红队复现与修复、原生精选导出、强制中断恢复、跨平台验证范围 |
-| 2026-12-19 | [Muffin Tidy 个人影像库技术设计](./design/2026-12-19-photo-library-design.md) | CLI 与桌面端共享核心、原片入库与筛选、Immich 精选发布、加密备份及分阶段验收 |
 | 2026-09-29 | [手机直连修复与验证](./testing/phone-import-20260929.md) | 入口与状态接线、Windows 编译依赖、取消与复制失败、缓存安全及验收边界 |
 | 2026-06-25 | [手机直连导入（MTP）详细设计](./design/2026-06-21-phone-direct-import-design.md) | 订正：§12.2 根因更正为 opener path 作用域为空集（拒一切路径，非「仅目录」）；新增 Rust 命令 `open_path_default` 修复「打开日志」按钮，去掉静默 catch，移除死权限 `opener:allow-open-path` |
 | 2026-06-25 | [手机直连导入（MTP）详细设计](./design/2026-06-21-phone-direct-import-design.md) | 更新：移除 PoC（poc.rs / PoCDevicePanel.vue 及 lib.rs/HomeView.vue 全部引用），正式入口为其超集 |
