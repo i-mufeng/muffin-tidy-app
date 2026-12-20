@@ -7,6 +7,7 @@ mod portable;
 mod scanner;
 mod stream;
 mod thumb;
+mod vision;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -379,20 +380,31 @@ async fn preload_thumbnails(
 static IMAGE_JOBS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 static IMAGE_READY: std::sync::Condvar = std::sync::Condvar::new();
 
-struct ImagePermit;
+struct ImagePermit {
+    foreground: bool,
+}
 impl ImagePermit {
     fn acquire() -> Self {
+        Self::reserve(true)
+    }
+    fn background() -> Self {
+        Self::reserve(false)
+    }
+    fn reserve(foreground: bool) -> Self {
         let mut active = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         while *active >= 2 {
             active = IMAGE_READY.wait(active).unwrap_or_else(|e| e.into_inner());
         }
         *active += 1;
-        Self
+        Self { foreground }
     }
 }
 impl Drop for ImagePermit {
     fn drop(&mut self) {
         let mut active = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        if self.foreground {
+            vision::preview_finished();
+        }
         *active -= 1;
         IMAGE_READY.notify_one();
     }

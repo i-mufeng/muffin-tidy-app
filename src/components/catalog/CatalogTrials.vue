@@ -37,6 +37,13 @@
             @click="freeze">冻结范围并开始</button></div>
         </div>
         <h2>已冻结试验</h2>
+        <div v-if="trials.some(t => t.split === 'dev' && t.state === 'consumed')" class="lib-box lib-stack">
+          <VisionPackage label="设置对照模型包" :running="comparing">
+            <template #intro>
+              <p class="lib-muted">在这里配置模型即可计算开发集对照，无需打开其他事件的建议。</p>
+            </template>
+          </VisionPackage>
+        </div>
         <p v-if="!trials.length" class="lib-muted">尚无试验</p>
         <section v-for="t in trials" :key="t.trial_id" class="lib-stack lib-box">
           <div class="lib-row">
@@ -59,7 +66,9 @@
             <button :disabled="lib.busy" @click="confirming = ''">取消</button>
             <button :disabled="lib.busy" @click="submit(t, 'withdraw')">确认撤回</button>
           </div>
-          <TrialReport v-if="metrics?.id === t.trial_id" :data="metrics.data" />
+          <SemanticComparison v-if="t.split === 'dev' && t.state === 'consumed'" :trial="t" v-model:comparing="comparing"
+            @refresh="lib.run('刷新试验', refresh)" />
+          <TrialReport v-if="t.state === 'consumed' && metrics?.id === t.trial_id" :data="metrics.data" />
         </section>
       </template>
 
@@ -101,6 +110,8 @@ import { computed, onMounted, onUnmounted, ref, shallowRef } from "vue";
 import { useCatalogStore } from "../../stores/catalog";
 import { keyOf } from "../../lib/catalog";
 import type { Metrics, Split, Trial, TrialGroup } from "../../lib/vision";
+import SemanticComparison from "./SemanticComparison.vue";
+import VisionPackage from "./VisionPackage.vue";
 import TrialReport from "./TrialReport.vue";
 
 const lib = useCatalogStore();
@@ -108,6 +119,7 @@ const split = ref<Split>("dev");
 const splits = { dev: "开发集", train: "训练对", test: "留出测试" };
 const states = { open: "标注中", sealed: "已封存", consumed: "已生成报告", withdrawn: "已撤回", invalid: "已失效" };
 const trials = shallowRef<Trial[]>([]);
+const comparing = ref(false);
 const active = shallowRef<Trial>();
 const group = shallowRef<TrialGroup>();
 const metrics = shallowRef<{ id: string; data: Metrics }>();

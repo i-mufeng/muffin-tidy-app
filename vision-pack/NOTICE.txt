@@ -1,0 +1,8 @@
+Muffin Tidy optional local inference package (Windows x64)
+DINOv2 ViT-S/14, Copyright Meta Platforms, Inc. and affiliates.
+Source: https://huggingface.co/facebook/dinov2-small/tree/ed25f3a31f01632728cabb09d1542f84ab7b0056
+Adapted for a fixed 224px crop with a CLS-only ONNX export. Apache 2.0, see LICENSE-dino.txt.
+ONNX Runtime 1.23.2 (Microsoft), see ort-LICENSE and ort-ThirdPartyNotices.txt.
+The optional CUDA build also includes NVIDIA runtimes under their respective licenses.
+The CUDA assembly is for local testing. Verify redistribution rights before distribution.
+This package does not include a GPU driver.

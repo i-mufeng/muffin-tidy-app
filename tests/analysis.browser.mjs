@@ -51,9 +51,30 @@ try {
         groups: all.slice(r.query.offset, r.query.offset + r.query.limit), evaluation: { ...stats },
         model_id: "cpu-v1", backend: r.profile === "gpu" ? "cpu_fallback" : "cpu" };
     };
+    const selectedGroups = r => {
+      const ids = new Set(r.selected.map(a => a.asset_id));
+      return suggestions({ ...r, query: { ...r.query, offset: 0, limit: 13 } }).groups
+        .map(g => ({ ...g, members:g.members.filter(m => ids.has(m.asset.asset_id)), candidates:g.candidates.filter(id => ids.has(id)) }))
+        .filter(g => g.members.length);
+    };
+    const prefer = (group, selected) => {
+      if (!group || !selected.length || selected.length > 4) throw new Error("候选范围错误");
+      const ids = selected.map(a => a.asset_id);
+      group.candidates = [...new Set([...ids, ...group.candidates])].slice(0,4);
+      for (const m of group.members) m.selection = ids.includes(m.asset.asset_id) ? "人工选择" :
+        group.candidates.includes(m.asset.asset_id) ? "技术首选" : null;
+      return group;
+    };
     window.requests = [];
     mockIPC(async (cmd, args) => {
-      if (cmd === "catalog_cancel" && args.session === "session") return stop(args.operationId);
+      if (cmd === "catalog_cancel" && args.session === "session") {
+        if (window.visionPending === args.operationId) {
+          window.visionPending = null;
+          window.finishLate();
+          return;
+        }
+        return stop(args.operationId);
+      }
       if (cmd !== "catalog_call") throw new Error("Unexpected command " + cmd);
       const r = args.request;
       if (r.action !== "preview") window.requests.push(structuredClone(r));
@@ -65,20 +86,38 @@ try {
       if (r.action === "page") return { seq, items: assets, total: 14, offset: 0, review: 0, selected: 0, focus_id: "a1" };
       if (r.action === "preview") return image;
       if (r.action === "suggestions") return suggestions(r);
-      if (r.action === "vision_selection") {
-        const ids = new Set(r.selected.map(a => a.asset_id));
-        return suggestions({ ...r, query: { ...r.query, offset: 0, limit: 13 } }).groups
-          .map(g => ({ ...g, members:g.members.filter(m => ids.has(m.asset.asset_id)), candidates:g.candidates.filter(id => ids.has(id)) }))
-          .filter(g => g.members.length);
+      if (r.action === "vision_status") return { installed: !!window.hasPack, revision: "config" };
+      if (r.action === "vision_configure") {
+        if (r.package !== "t3" || !r.operation_id || !r.cuda) throw new Error("模型授权错误");
+        window.hasPack = true;
+        return { installed:true, revision:"config", cuda:true, cuda_available:true, ort:"1.23.2" };
       }
+      if (r.action === "vision_disconnect") {
+        window.hasPack = false;
+        return { installed:false };
+      }
+      if (r.action === "vision_analyze") {
+        if (r.revision !== "config" || r.seq !== seq || !r.operation_id) throw new Error("旧配置");
+        if (window.holdVision) {
+          window.visionPending = r.operation_id;
+          await new Promise(resolve => { window.finishLate = resolve; });
+        }
+        if (r.selected) {
+          if (r.snapshots || r.preferred) throw new Error("勾选和整组不能混用");
+          return { seq, computed:0, hits:0, retries:0, groups:selectedGroups(r).map(group =>
+            ({ group, backend:"rules", note:"无需压缩或已手动指定" })) };
+        }
+        const groups = suggestions(r).groups.map(g => {
+          const preferred = r.preferred[g.snapshot_id];
+          return preferred ? prefer(g, preferred) : g;
+        });
+        return { seq, computed:5, hits:0, retries:2, groups:groups.map(group =>
+          ({ group, backend:"cpu", note:"测试后端回退" })) };
+      }
+      if (r.action === "vision_selection") return selectedGroups(r);
       if (r.action === "vision_swap") {
         const group = suggestions(r).groups.find(g => g.snapshot_id === r.snapshot_id);
-        if (!group || !r.selected.length || r.selected.length > 4) throw new Error("候选范围错误");
-        const ids = r.selected.map(a => a.asset_id);
-        group.candidates = [...new Set([...ids, ...group.candidates])].slice(0,4);
-        for (const m of group.members) m.selection = ids.includes(m.asset.asset_id) ? "人工选择" :
-          group.candidates.includes(m.asset.asset_id) ? "技术首选" : null;
-        return group;
+        return prefer(group, r.selected);
       }
       if (r.action === "analyze") {
         if (first) {
@@ -166,11 +205,50 @@ try {
   await run("展开原组");
   assert.equal(await marked.count(), 5);
   await btn("优先换入").last().click(); await idle();
-  assert.deepEqual((await log("vision_swap"))[0].selected, [{ asset_id: "a17", asset_rev: 1, decision_rev: 2 }]);
+  const swap = (await log("vision_swap"))[0];
+  assert.deepEqual(swap.selected, [{ asset_id: "a17", asset_rev: 1, decision_rev: 2 }]);
   await run("上一页"); await run("下一页");
   await page.getByText(/候选 1 · 人工选择/).waitFor();
+  await run("本地 AI 初筛");
+  assert.equal(await btn("初筛当前页").count(), 0);
+  await run("选择离线模型包");
+  const review = page.getByRole("region", { name: "本地 AI 初筛" });
+  await review.getByText(/不继承整组的临时换入/).waitFor();
+  await click("初筛勾选的 1 项");
+  await review.getByText(/后端降级 0 次/).waitFor();
+  assert.deepEqual(await review.locator("article .lib-text").allTextContents(), ["0.jpg"]);
+  await review.getByText("第 1 组", { exact: true }).waitFor();
+  const explicit = (await log("vision_analyze"))[0];
+  assert.deepEqual(explicit.selected.map(a => a.asset_id), ["a0"]);
+  assert.equal(explicit.snapshots, undefined);
+  assert.equal(explicit.preferred, undefined);
+  await run("收起初筛结果");
+  await page.evaluate(() => { window.holdVision = true; });
+  await click("初筛勾选的 1 项");
+  await page.waitForFunction(() => window.visionPending);
+  assert.ok(await btn("浏览照片").isEnabled());
+  await click("停止初筛");
+  await page.waitForFunction(() => !window.visionPending);
+  await page.evaluate(() => { window.holdVision = false; });
+  assert.equal(await review.locator("article").count(), 0);
+  await run("清空勾选");
+  await click("初筛当前页");
+  await review.getByText(/后端降级 2 次/).waitFor();
+  const full = (await log("vision_analyze")).at(-1);
+  assert.equal(full.query.offset, 12);
+  assert.equal(full.selected, undefined);
+  assert.deepEqual(full.snapshots, [swap.snapshot_id]);
+  assert.deepEqual(full.preferred, { [swap.snapshot_id]:swap.selected });
+  await review.getByText("第 13 组", { exact: true }).waitFor();
+  assert.deepEqual(await review.locator("article .lib-text").allTextContents(), ["17.jpg","13.jpg","14.jpg","15.jpg"]);
+  await click("查看完整组");
+  assert.equal(await review.locator("article .lib-text").count(), 5);
+  await click("只看入围");
+  await run("停用模型包");
+  await run("本地 AI 初筛");
   await run("恢复算法候选");
   assert.equal((await log("analysis_edit")).length, 1);
+  await run("上一页"); await marked.first().check(); await run("下一页");
   await marked.first().check();
   await run("仅看勾选范围");
   assert.deepEqual((await log("vision_selection"))[0].selected.map(a=>a.asset_id), ["a0","a13"]);

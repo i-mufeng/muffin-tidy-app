@@ -21,7 +21,8 @@ try {
       members: [{ name: "sample" + i + ".jpg", bytes: 1234, role: "photo", ordinal: 0, owner_ext: "", file_id: "f" + i }],
     }));
     const image = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>');
-    let seq = 9, nonce = 0, trial;
+    let seq = 9, nonce = 0, trial, frozen;
+    let config = { installed:false };
     window.requests = [];
     window.failCrop = true;
     mockIPC(async (cmd, args) => {
@@ -62,6 +63,33 @@ try {
           if (!trial.groups.some(g => g.status === "pending")) trial.state = "sealed";
         }
         return structuredClone(trial);
+      }
+      if (r.action === "vision_status") {
+        if (!window.delayedOnce) {
+          window.delayedOnce = true;
+          await new Promise(resolve => { window.resumeStatus = resolve; });
+        }
+        return config;
+      }
+      if (r.action === "vision_configure") {
+        if (!r.operation_id || r.package !== "t4" || r.cuda !== false) throw new Error("wrong package");
+        config = { installed:true, revision:"v1", cuda:r.cuda, cuda_available:true, ort:"1.23.2" };
+        return config;
+      }
+      if (r.action === "vision_disconnect") {
+        config = { installed:false };
+        return config;
+      }
+      if (r.action === "trial_comparison") {
+        if (r.trial_id !== trial.trial_id || r.seq !== seq || !r.operation_id) throw new Error("wrong comparison");
+        if (frozen) return frozen;
+        if (!config.installed || r.revision !== "v1") throw new Error("no model");
+        trial.seq = ++seq;
+        const rate = { hits:1, total:1, event_count:1, event_mean:1 };
+        const arm = { hit_at_four:rate, compressed_hit_at_four:{ hits:0,total:0,event_count:0,event_mean:null },
+          required_miss_rate:rate, conditional_top1:rate, end_to_end_top1:rate };
+        frozen = { current_active:false, semantic_groups:1, fallback_groups:1, baseline:arm,current:arm,quality_pool:arm,explore_last:arm };
+        return frozen;
       }
       if (r.action === "trial_report") {
         if (!r.operation_id || trial.split !== "dev" || trial.state !== "sealed") throw new Error("unready trial");
@@ -117,13 +145,36 @@ try {
   assert.deepEqual(choice.required, ["a1"]);
   await run("返回试验列表"); await run("继续盲评");
   await run("无合格项");
+  assert.equal(await btn("设置对照模型包").count(), 0);
   await run("计算并冻结报告");
   await page.getByText("端到端首选命中").waitFor();
   await page.getByText("逐组核对漏选").click();
   await page.getByText(/首选落选 · 漏掉必留 1 项/).waitFor();
+  assert.equal((await log("vision_status")).length, 0);
+  await run("开发集 · 读取或冻结四路对照");
+  await page.waitForFunction(() => !!window.resumeStatus);
+  await run("浏览照片");
+  await page.evaluate(() => window.resumeStatus());
+  await run("全组盲评");
+  assert.equal((await log("trial_comparison")).length, 0);
+  await run("设置对照模型包");
+  await panel.getByLabel("下次选包优先 CUDA").uncheck();
+  await run("选择离线模型包");
+  await panel.getByText(/ORT 1.23.2 · CPU/).waitFor();
+  await run("开发集 · 读取或冻结四路对照");
+  await page.getByText("末位探索", { exact: true }).waitFor();
+  await page.getByText(/语义组 1 · 回退 1 · 冻结时沿用规则/).waitFor();
+  await panel.getByText("压缩组入围", { exact: true }).waitFor();
+  assert.equal(await panel.getByText("0/0 · —", { exact: true }).count(), 4);
+  await run("停用模型包");
+  await run("浏览照片");
+  await run("全组盲评");
+  await run("开发集 · 读取或冻结四路对照");
+  await page.getByText("末位探索", { exact: true }).waitFor();
+  assert.deepEqual((await log("trial_comparison")).map(r => r.revision), ["v1",null]);
   await run("撤回试验…"); await run("确认撤回");
   assert.equal((await log("trial_choice")).at(-1).choice.action, "withdraw");
-  for (const name of ["analysis_edit","analyze","suggestions","decide","publish_plan"]) {
+  for (const name of ["analysis_edit","analyze","suggestions","vision_analyze","decide","publish_plan"]) {
     assert.equal((await log(name)).length, 0);
   }
   assert.deepEqual(errors, []);

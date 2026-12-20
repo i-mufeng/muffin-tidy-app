@@ -55,6 +55,8 @@
         </p>
       </header>
 
+      <SemanticReview v-if="result && !blind && !pair" :seq="result.seq" :paused="result.paused" :groups="result.groups" :offset="offset"
+        :selection="[...chosen.values()]" :options="options(offset)" :preferred="preferences" />
       <details v-if="evaluation" class="lib-box">
         <summary>偏好与盲评 · {{ evaluation.active ? "已启用个性化排序" : "使用规则排序" }}</summary>
         <div class="lib-stack experiment">
@@ -84,7 +86,7 @@
             <button class="lib-tail" :disabled="lib.busy" @click="clearing = true">清除分析缓存…</button>
           </div>
           <div v-if="clearing" class="lib-row lib-warning">
-            清除全库所有模型和特征，保留偏好、人工分组、反馈与原决定。解码失败的项目可重新分析。
+            清除本图库所有模型、常规特征和离线 AI 向量，保留偏好、人工分组、反馈与原决定。解码失败的项目可重新分析。
             <button :disabled="lib.busy" @click="clearing = false">保留缓存</button>
             <button :disabled="lib.busy" @click="edit('clear', [])">确认清除</button>
           </div>
@@ -179,6 +181,7 @@ import { computed, nextTick, onMounted, ref, shallowRef } from "vue";
 import { useCatalogStore } from "../../stores/catalog";
 import { filters, keyOf, type Asset } from "../../lib/catalog";
 import type { CandidateGroup as Group } from "../../lib/vision";
+import SemanticReview from "./SemanticReview.vue";
 import AnalysisCompare from "./AnalysisCompare.vue";
 import CatalogPhoto from "./CatalogPhoto.vue";
 
@@ -231,6 +234,10 @@ function closeScope() {
 }
 const compact = ref(new Set<string>());
 const swaps = ref(new Map<string, { selected: Asset[]; group: Group }>());
+const preferences = computed(() => Object.fromEntries((result.value?.groups ?? []).flatMap(g => {
+  const swap = swaps.value.get(g.snapshot_id);
+  return swap ? [[g.snapshot_id, swap.selected]] : [];
+})));
 function fold(g: Group) {
   if (compact.value.has(g.snapshot_id)) compact.value.delete(g.snapshot_id);
   else compact.value.add(g.snapshot_id);

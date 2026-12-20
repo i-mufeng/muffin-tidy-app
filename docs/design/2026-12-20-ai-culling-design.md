@@ -1,6 +1,6 @@
 # Muffin Tidy 智能选片技术设计
 
-2026-12-20 · 评审定稿 · [P8 已实现](../testing/2026-12-20-p8-offline.md) · [分阶段实施计划](2026-12-20-ai-culling-plan.md) · [现有本地分析](2026-12-20-local-analysis-inbox.md) · [影像库主设计](2026-12-19-photo-library-design.md#review)
+2026-12-20 · 评审定稿 · [P9 已实现](../testing/2026-12-20-p9-offline.md) · [P8 已实现](../testing/2026-12-20-p8-offline.md) · [分阶段实施计划](2026-12-20-ai-culling-plan.md) · [现有本地分析](2026-12-20-local-analysis-inbox.md) · [影像库主设计](2026-12-19-photo-library-design.md#review)
 
 **要解决的问题**　同一瞬间拍了二十张，清晰度最高的那张恰好有人闭眼。用户需要快速找到值得留下的几张，同时能看见候选之外的照片、知道推荐依据、自己决定是否精选。衡量收益时先看有没有漏掉人选，再看首选是否更准、操作是否更快。
 
@@ -13,7 +13,7 @@
 <a id="base"></a>
 ## 1. 两仓接入点
 
-以下为设计时的代码基线。v4 迁移、独立盲评与规则候选已在 P8 交付。后续语义模型、联网复评和新版个人排序仍处于设计阶段。
+以下为设计时的代码基线。v4 迁移、独立盲评与规则候选已在 P8 交付。P9 已交付可选离线包、组内补位和开发集四路对照，见[实现与限制](../testing/2026-12-20-p9-offline.md)。联网复评和新版个人排序仍处于设计阶段。
 
 核对了 GitHub 默认分支、工作树 HEAD 和 [App 的 Cargo.toml](../../src-tauri/Cargo.toml)。[muffin-tidy 主仓 ae4b1be](https://github.com/i-mufeng/muffin-tidy/tree/ae4b1be728bb05ef71cd4b9e0a056eb1c70c8265) 位于 `master`，[桌面端 237ce55](https://github.com/i-mufeng/muffin-tidy-app/tree/237ce554d39eafda91acb4dfcc21cfea1677ea32) 位于 `main`。App 的 `tidy-core`、`tidy-catalog` 和测试用 `tidy-fixtures` 已固定至同一主仓提交。以下链接中的主仓文件固定到该提交，桌面文件用仓内相对路径。
 

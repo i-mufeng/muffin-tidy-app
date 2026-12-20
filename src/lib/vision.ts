@@ -28,3 +28,15 @@ export interface Metrics {
   hit_at_four: Rate; compressed_hit_at_four: Rate; conditional_top1: Rate;
   end_to_end_top1: Rate; acceptable_top1: Rate; required_miss_rate: Rate; false_push_rate: Rate;
 }
+
+export type LocalConfig = { installed: false } | {
+  installed: true; revision: string; cuda: boolean; cuda_available: boolean; package: string; model: string; ort: string;
+};
+export interface LocalResult {
+  seq: number; hits: number; computed: number; retries: number; infer_us: number;
+  groups: { group: CandidateGroup; backend: "rules" | "cpu" | "cuda"; note: string }[];
+}
+export interface Comparison {
+  protocol: string; current_active: boolean; semantic_groups: number; fallback_groups: number;
+  baseline: Metrics; current: Metrics; quality_pool: Metrics; explore_last: Metrics;
+}

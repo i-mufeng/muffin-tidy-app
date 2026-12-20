@@ -2,11 +2,14 @@
 mod analysis;
 mod immich;
 mod inbox;
+mod local_vision;
 pub(crate) mod motion;
 mod protection;
 #[cfg(test)]
 mod tests;
 mod vault;
+#[cfg(test)]
+mod vision_tests;
 use crate::{base64_jpeg, portable, thumb, ImagePermit, MEDIA};
 use anyhow::{bail, ensure, Context, Result};
 pub(crate) use protection::start_scheduler;
@@ -56,6 +59,7 @@ struct Session {
     protecting: std::collections::HashSet<String>,
     playback: VecDeque<Arc<motion::Playback>>,
     blind: analysis::BlindPreviews,
+    vision: local_vision::Config,
 }
 struct FrozenEdits {
     generation: u64,
@@ -90,7 +94,10 @@ impl Progress {
         Ok(Self(flag))
     }
     fn pending_publish(req: &Value) -> Result<Option<Self>> {
-        if req["action"] == "publish_advance" {
+        if matches!(
+            req["action"].as_str(),
+            Some("publish_advance" | "trial_comparison" | "vision_analyze")
+        ) {
             return Ok(Some(Self::begin(
                 field(req, "session")?,
                 field(req, "operation_id")?,
@@ -343,6 +350,7 @@ impl Registry {
             protecting: Default::default(),
             playback: VecDeque::new(),
             blind: Default::default(),
+            vision: Default::default(),
         });
         Ok(info)
     }
@@ -577,6 +585,8 @@ fn dispatch(app: tauri::AppHandle, req: Value, pending: Option<Progress>) -> Res
         );
     };
     match field(&req, "action")? {
+        name @ ("vision_status" | "vision_disconnect" | "vision_configure" | "vision_analyze"
+        | "trial_comparison") => local_vision::handle(&req, name, pending, notify),
         name @ ("analyze" | "analysis_edit" | "analysis_train" | "suggestions"
         | "analysis_crop" | "vision_swap" | "vision_selection" | "trial_open"
         | "trial_list" | "trial_choice" | "trial_report") => analysis::handle(&req, name, notify),
@@ -613,6 +623,10 @@ fn dispatch(app: tauri::AppHandle, req: Value, pending: Option<Progress>) -> Res
 
 #[tauri::command]
 pub(super) async fn catalog_call(app: tauri::AppHandle, request: Value) -> Result<Value, String> {
+    use tauri::Manager;
+    if let Ok(path) = app.path().app_cache_dir() {
+        local_vision::set_cache(path);
+    }
     // Register before the worker queue and catalog lock. A cancellation
     // arriving while the previous operation finishes must reach this call.
     let pending = Progress::pending_publish(&request).map_err(|e| e.to_string())?;

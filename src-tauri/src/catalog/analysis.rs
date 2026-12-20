@@ -9,7 +9,7 @@ mod gpu;
 #[cfg(windows)]
 static GPU: LazyLock<Mutex<Option<gpu::Gpu>>> = LazyLock::new(|| Mutex::new(gpu::Gpu::new().ok()));
 
-fn backend(request: &Value) -> Result<(&'static str, Profile)> {
+pub(super) fn backend(request: &Value) -> Result<(&'static str, Profile)> {
     match field(request, "profile")? {
         "cpu" => Ok(("cpu", Profile::default())),
         "gpu" => {
@@ -46,7 +46,7 @@ fn descriptor(img: &image::GrayImage, hardware: bool) -> Option<Vec<f32>> {
     None
 }
 
-fn read_frame(path: &Path, hardware: bool) -> Result<Option<Frame>> {
+pub(super) fn read_frame(path: &Path, hardware: bool) -> Result<Option<Frame>> {
     let _permit = ImagePermit::acquire();
     let Ok(src) = thumb::decode_original(path, 512) else {
         return Ok(None);
@@ -266,9 +266,19 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
         _ => {}
     }
     if action == "analysis_edit" {
-        return update(req, |cat| {
-            Ok(to_value(cat.review_analysis(op()?, &value(req, "edit")?)?)?)
-        });
+        let edit: AnalysisEdit = value(req, "edit")?;
+        let (reply, purge) = update(req, |cat| {
+            let seq = cat.review_analysis(op()?, &edit)?;
+            Ok((
+                seq,
+                (edit.action == "clear").then(|| local_vision::clear(cat)),
+            ))
+        })?;
+        if let Some(data) = purge {
+            data.and_then(local_vision::purge)
+                .context("已使旧缓存失效，磁盘清理未完成")?;
+        }
+        return Ok(json!(reply));
     }
     let (mut name, mut profile) = backend(req)?;
     if action == "analysis_train" {

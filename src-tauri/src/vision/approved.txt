@@ -1,0 +1,3 @@
+# SHA-256 of approved standalone manifests, one per line
+8023ea7a368654d73efb8a950aec3eab5f31ae8a4e3ff9bcc66bc6ceb02af423
+e76f911d9cd561a11f64ba4849e35d7d2eb7685b7346b3e5b19f816a751c9467
