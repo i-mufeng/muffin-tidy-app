@@ -4092,7 +4092,7 @@ dependencies = [
 [[package]]
 name = "tidy-core"
 version = "0.1.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=be90ca40337654c78c05db61433e3e7ec9236c27#be90ca40337654c78c05db61433e3e7ec9236c27"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=99970b32cf72f5f14b3e07c29850c32816d2bf63#99970b32cf72f5f14b3e07c29850c32816d2bf63"
 dependencies = [
  "chrono",
  "quick-xml 0.38.4",
@@ -4102,7 +4102,7 @@ dependencies = [
 [[package]]
 name = "tidy-fixtures"
 version = "1.0.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=be90ca40337654c78c05db61433e3e7ec9236c27#be90ca40337654c78c05db61433e3e7ec9236c27"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=99970b32cf72f5f14b3e07c29850c32816d2bf63#99970b32cf72f5f14b3e07c29850c32816d2bf63"
 dependencies = [
  "filetime",
  "serde",

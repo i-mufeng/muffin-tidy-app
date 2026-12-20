@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.7.0", features = [] }
 
 [dependencies]
-tidy-core = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "be90ca40337654c78c05db61433e3e7ec9236c27" }
+tidy-core = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "99970b32cf72f5f14b3e07c29850c32816d2bf63" }
 tauri = { version = "2.12.0", features = [] }
 tauri-plugin-opener = "2.6.0"
 tauri-plugin-dialog = "2.8.0"
@@ -38,7 +38,7 @@ tempfile = "3.27"
 http-range = "0.1.5"
 
 [dev-dependencies]
-tidy-fixtures = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "be90ca40337654c78c05db61433e3e7ec9236c27" }
+tidy-fixtures = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "99970b32cf72f5f14b3e07c29850c32816d2bf63" }
 
 # Windows: WIC for HEIC / RAW decoding, Shell thumbnail for video first-frame
 [target.'cfg(windows)'.dependencies]

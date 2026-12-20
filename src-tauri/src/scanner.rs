@@ -358,7 +358,10 @@ fn pair_live_photos(
     should_cancel: &impl Fn() -> bool,
     on_progress: &mut impl FnMut(ScanProgress),
 ) -> Result<()> {
-    use std::collections::{HashMap, HashSet};
+    use tidy_core::{
+        pairing::{self, Decision, Evidence, Options},
+        MemberRole, Observation, Policy,
+    };
 
     let total = files.len();
     let mut last_progress = std::time::Instant::now();
@@ -367,115 +370,56 @@ fn pair_live_photos(
         current: 0,
         total,
     });
-    if should_cancel() {
-        bail!("scan cancelled");
+    if identifiers.len() != total {
+        bail!("扫描结果和实况标识数量不一致");
     }
 
-    // 标识冲突、一个标识有多个候选或同目录重名有歧义时保留独立条目。
-    let mut removed = HashSet::new();
-    let mut by_id: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut by_stem: HashMap<(std::path::PathBuf, String), Vec<usize>> = HashMap::new();
-    for (i, (file, identifier)) in files.iter().zip(&identifiers).enumerate() {
+    let mut observations = Vec::with_capacity(total);
+    for (file, id) in files.iter().zip(&identifiers) {
         if should_cancel() {
             bail!("scan cancelled");
         }
-        if let Some(id) = identifier {
-            if !id.trim().is_empty() {
-                by_id
-                    .entry(id.trim().to_ascii_lowercase())
-                    .or_default()
-                    .push(i);
-            }
-        }
-        let path = Path::new(&file.source_path);
-        if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
-            by_stem
-                .entry((parent.to_owned(), stem.to_string_lossy().to_lowercase()))
-                .or_default()
-                .push(i);
-        }
-        if last_progress.elapsed() >= std::time::Duration::from_millis(100) {
-            on_progress(ScanProgress {
-                stage: "pairing",
-                current: i + 1,
-                total,
-            });
-            last_progress = std::time::Instant::now();
-        }
+        observations.push(Observation {
+            path: Path::new(&file.source_path),
+            media_type: file.media_type.clone(),
+            content_id: id.as_deref(),
+            make: file.exif_info.get("品牌").map(String::as_str),
+            duration: file.duration,
+        });
     }
+    let plan = pairing::pair(
+        &observations,
+        Options::new(Policy::Workspace023),
+        |_, _| false, // 工作区只使用扫描阶段缓存的轨道证据。
+        should_cancel,
+        |current| {
+            if last_progress.elapsed() >= std::time::Duration::from_millis(100) {
+                on_progress(ScanProgress {
+                    stage: "pairing",
+                    current,
+                    total,
+                });
+                last_progress = std::time::Instant::now();
+            }
+        },
+    )
+    .map_err(|_| anyhow::anyhow!("scan cancelled"))?;
+    drop(observations);
 
-    let candidates = by_id
-        .values()
-        .map(|v| (v, true))
-        .chain(by_stem.values().map(|v| (v, false)));
-    for (indices, exact) in candidates {
+    for (ii, member) in plan.members.iter().enumerate() {
         if should_cancel() {
             bail!("scan cancelled");
         }
-        let &[a, b] = indices.as_slice() else {
-            continue;
-        };
-        let (ii, vi) = match (&files[a].media_type, &files[b].media_type) {
-            (MediaType::Img, MediaType::Vdo) => (a, b),
-            (MediaType::Vdo, MediaType::Img) => (b, a),
-            _ => continue,
-        };
-        if removed.contains(&vi) {
+        if member.role != MemberRole::Still {
             continue;
         }
-        let ext = |f: &ScannedFile| {
-            Path::new(&f.source_path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        };
-        let video_ext = ext(&files[vi]);
-        if !matches!(video_ext.as_str(), "mov" | "mp4")
-            || !files[vi].duration.is_some_and(|d| d.is_finite() && d > 0.0)
-        {
+        let Decision::Paired {
+            partner: vi,
+            evidence,
+        } = member.decision
+        else {
             continue;
-        }
-        if !exact {
-            if identifiers[ii].is_some() && identifiers[vi].is_some() {
-                continue;
-            }
-            {
-                let ambiguous = [ii, vi]
-                    .into_iter()
-                    .filter_map(|i| identifiers[i].as_ref())
-                    .any(|s| {
-                        by_id
-                            .get(&s.trim().to_ascii_lowercase())
-                            .is_some_and(|v| v.len() > 1)
-                    });
-                if ambiguous {
-                    continue;
-                }
-            }
-            if !matches!(
-                ext(&files[ii]).as_str(),
-                "heic" | "heif" | "jpeg" | "jpg" | "jpe"
-            ) || files[vi].duration.is_some_and(|d| d > 5.0)
-            {
-                continue;
-            }
-            let name = Path::new(&files[ii].source_path)
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            let make = files[ii]
-                .exif_info
-                .get("品牌")
-                .map(|m| m.to_ascii_lowercase())
-                .unwrap_or_default();
-            if video_ext == "mp4"
-                && !(make.contains("huawei") || make.contains("honor") || name.starts_with("lpo-"))
-            {
-                continue;
-            }
-        }
+        };
         let (primary, motion) = if ii < vi {
             let (before, after) = files.split_at_mut(vi);
             (&mut before[ii], &after[0])
@@ -484,25 +428,24 @@ fn pair_live_photos(
             (&mut after[0], &before[vi])
         };
         primary.media_type = MediaType::Lpo;
-        primary.live_type = Some(if exact || video_ext == "mov" {
-            LiveType::Apple
-        } else {
+        primary.live_type = Some(if evidence == Evidence::FilenameHuawei {
             LiveType::Huawei
+        } else {
+            LiveType::Apple
         });
         primary.video_path = Some(motion.source_path.clone());
         primary.file_size = primary.file_size.saturating_add(motion.file_size);
         primary.revision.push('+');
         primary.revision.push_str(&motion.revision);
-        removed.insert(vi);
     }
 
     if should_cancel() {
         bail!("scan cancelled");
     }
-    // 一次线性压缩，避免大量 Live Photo 配对时反复搬移整个 Vec。
+    // 只折叠已明确配对的外部视频，保留未配对成员和内嵌动态图。
     let mut index = 0;
     files.retain(|_| {
-        let keep = !removed.contains(&index);
+        let keep = plan.members[index].role != MemberRole::Motion;
         index += 1;
         keep
     });
@@ -511,6 +454,9 @@ fn pair_live_photos(
         current: total,
         total,
     });
+    if should_cancel() {
+        bail!("scan cancelled");
+    }
     Ok(())
 }
 
@@ -1253,6 +1199,66 @@ mod progress_tests {
         }
         pair_live_photos(&mut files, vec![None, None], &|| false, &mut |_| {}).unwrap();
         assert_eq!(files.len(), 2);
+    }
+
+    #[test]
+    fn cancellation_at_final_pairing_progress_discards_the_scan() {
+        let dir = Fixture::new();
+        dir.file("image.jpg");
+        let cancelled = std::cell::Cell::new(false);
+        let result = scan(
+            &dir.path,
+            || cancelled.get(),
+            |event| {
+                if event.stage == "pairing" && event.current == event.total {
+                    cancelled.set(true);
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "scan cancelled");
+    }
+
+    #[test]
+    fn video_first_mp4_uses_cached_identifier_or_camera_evidence() {
+        let dir = Fixture::new();
+        dir.file("photo.jpg");
+        dir.file("photo.mp4");
+        let mut original = scan(&dir.path, || false, |_| {}).unwrap();
+        original.sort_by_key(|f| f.media_type != MediaType::Vdo);
+        assert_eq!(original.len(), 2);
+        original[0].duration = Some(3.0);
+        original[1].exif_info.insert("品牌".into(), "HONOR".into());
+        let revision = format!("{}+{}", original[1].revision, original[0].revision);
+        for exact in [true, false] {
+            let mut files = original.clone();
+            let id = exact.then(|| "shared".to_string());
+            let mut progress = Vec::new();
+            pair_live_photos(&mut files, vec![id.clone(), id], &|| false, &mut |p| {
+                progress.push(p.current);
+            })
+            .unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].source_path, original[1].source_path);
+            assert_eq!(files[0].video_path.as_ref(), Some(&original[0].source_path));
+            assert_eq!(files[0].revision, revision);
+            assert!(matches!(
+                (&files[0].live_type, exact),
+                (Some(LiveType::Apple), true) | (Some(LiveType::Huawei), false)
+            ));
+            assert_eq!(progress.first(), Some(&0));
+            assert_eq!(progress.last(), Some(&2));
+        }
+        let cancelled = std::cell::Cell::new(false);
+        let error = pair_live_photos(
+            &mut original,
+            vec![None, None],
+            &|| cancelled.get(),
+            &mut |_| cancelled.set(true),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "scan cancelled");
+        assert_eq!(original.len(), 2);
+        assert!(original.iter().all(|file| file.video_path.is_none()));
     }
 
     #[test]
