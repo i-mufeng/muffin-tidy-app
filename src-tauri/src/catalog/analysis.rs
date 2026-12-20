@@ -1,7 +1,7 @@
 //! Interactive comparison and restartable local descriptor extraction.
 use super::*;
 use tidy_catalog::{
-    analysis::{AnalysisEdit, Frame, Profile},
+    analysis::{trials::TrialChoice, AnalysisEdit, Frame, Profile},
     decisions::Query,
 };
 #[cfg(windows)]
@@ -68,6 +68,89 @@ fn read_frame(path: &Path, hardware: bool) -> Result<Option<Frame>> {
     }))
 }
 
+/// Decoded originals are never retained. A choice requires successful, current
+/// previews of the *whole* group, even if the webview sent only a winner.
+#[derive(Default)]
+pub(super) struct BlindPreviews {
+    groups: VecDeque<PreviewGroup>,
+}
+struct PreviewGroup {
+    group: (String, String),
+    revisions: HashMap<String, (i64, String)>,
+}
+impl BlindPreviews {
+    fn remember(&mut self, req: &Value, rev: String) -> Result<()> {
+        let group = (
+            field(req, "trial_id")?.to_owned(),
+            field(req, "group_id")?.to_owned(),
+        );
+        // Late decodes after a skip must not evict the active group's proof.
+        let prior = self
+            .groups
+            .iter()
+            .position(|p| p.group == group)
+            .and_then(|i| self.groups.remove(i));
+        self.groups
+            .push_front(prior.unwrap_or_else(|| PreviewGroup {
+                group,
+                revisions: HashMap::new(),
+            }));
+        self.groups.truncate(4);
+        let current = self.groups.front_mut().context("缺少盲评预览")?;
+        let asset = field(req, "asset_id")?;
+        ensure!(
+            current.revisions.len() < 1024 || current.revisions.contains_key(asset),
+            "盲评组超出上限"
+        );
+        current
+            .revisions
+            .insert(asset.into(), (value(req, "asset_rev")?, rev));
+        Ok(())
+    }
+}
+
+fn choose(registry: &mut Registry, req: &Value) -> Result<Value> {
+    registry.session(req)?;
+    let choice: TrialChoice = value(req, "choice")?;
+    let session = registry.current.as_ref().context("图库已关闭")?;
+    if matches!(choice.action.as_str(), "choose" | "none") {
+        let previews = session
+            .blind
+            .groups
+            .iter()
+            .find(|p| p.group.0 == choice.trial_id && p.group.1 == choice.group_id)
+            .context("请先完整查看当前盲评组")?;
+        let group = session
+            .catalog
+            .trial_list()?
+            .into_iter()
+            .find(|t| t.trial_id == choice.trial_id)
+            .and_then(|t| t.groups.into_iter().find(|g| g.group_id == choice.group_id))
+            .context("盲评组已失效")?;
+        for r in group.members {
+            let (version, stamp) = previews
+                .revisions
+                .get(&r.asset_id)
+                .context("请先查看全组原片")?;
+            let path = preview_path(
+                registry,
+                &json!({"action":"analysis_crop", "session":session.token,
+                "asset_id":r.asset_id, "asset_rev":r.asset_rev}),
+            )?;
+            ensure!(
+                *version == r.asset_rev && *stamp == crate::scanner::revision(&path, None)?,
+                "预览已失效，请重新查看全组原片"
+            );
+        }
+    }
+    let session = registry.current.as_mut().context("图库已关闭")?;
+    Ok(to_value(
+        session
+            .catalog
+            .trial_choice(field(req, "operation_id")?, &choice)?,
+    )?)
+}
+
 fn crop(req: &Value) -> Result<Value> {
     let (x, y, zoom): (f64, f64, f64) = (value(req, "x")?, value(req, "y")?, value(req, "zoom")?);
     ensure!(
@@ -77,7 +160,13 @@ fn crop(req: &Value) -> Result<Value> {
     let _permit = ImagePermit::acquire();
     let path = preview_path(&*state()?, req)?;
     let rev = crate::scanner::revision(&path, None)?;
-    let mut src = thumb::decode_original(&path, (1600.0 * zoom) as u32)?;
+    let limit = if req.get("trial_id").is_some() {
+        ensure!(zoom == 1.0, "完整组盲评必须查看整张照片");
+        512
+    } else {
+        1600
+    };
+    let mut src = thumb::decode_original(&path, (f64::from(limit) * zoom) as u32)?;
     let window = |n: u32, c: f64| {
         let size = (f64::from(n) / zoom).round().max(1.0) as u32;
         let start = (f64::from(n) * c - f64::from(size) * 0.5)
@@ -90,11 +179,21 @@ fn crop(req: &Value) -> Result<Value> {
         let (top, h) = window(src.height(), y);
         src = src.crop(left, top, w, h);
     }
-    let bytes = thumb::encode_resized(src, 1600)?;
+    let bytes = thumb::encode_resized(src, limit)?;
     ensure!(
         preview_path(&*state()?, req)? == path && crate::scanner::revision(&path, None)? == rev,
         "原件已变化，请重新加载"
     );
+    if req.get("trial_id").is_some() {
+        let mut registry = state()?;
+        registry.session(req)?;
+        registry
+            .current
+            .as_mut()
+            .context("图库已关闭")?
+            .blind
+            .remember(req, rev)?;
+    }
     Ok(Value::String(base64_jpeg(bytes)))
 }
 
@@ -110,6 +209,62 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
         return crop(req);
     }
     state()?.session(req)?;
+    match action {
+        "trial_open" => {
+            return update(req, |cat| {
+                Ok(to_value(cat.trial_open(op()?, &value(req, "plan")?)?)?)
+            })
+        }
+        "trial_list" => return update(req, |cat| Ok(to_value(cat.trial_list()?)?)),
+        "trial_choice" => return choose(&mut *state()?, req),
+        "trial_report" => {
+            let trial_id = field(req, "trial_id")?;
+            let profile = Profile::default();
+            let trial = update(req, |cat| {
+                cat.trial_list()?
+                    .into_iter()
+                    .find(|t| t.trial_id == trial_id)
+                    .context("未找到试验")
+            })?;
+            ensure!(
+                trial.split == "dev" && matches!(trial.state.as_str(), "sealed" | "consumed"),
+                "仅支持已封存的开发集"
+            );
+            if trial.state == "sealed" {
+                let control = Progress::begin(field(req, "session")?, op()?)?;
+                // Freeze the same CPU baseline even when interactive analysis used D3D.
+                for (i, r) in trial.groups.iter().flat_map(|g| &g.members).enumerate() {
+                    ensure!(control.live(), "已停止，尚未生成报告");
+                    if let Some(task) = update(req, |cat| {
+                        let current = cat.asset(&r.asset_id)?;
+                        ensure!(
+                            current.asset_rev == r.asset_rev && current.decision != "reject",
+                            "成员已变更，请重新核对"
+                        );
+                        cat.analysis_task(
+                            &Revision {
+                                decision_rev: current.decision_rev,
+                                ..r.clone()
+                            },
+                            &profile,
+                        )
+                    })? {
+                        let frame = read_frame(&task.path, false)?;
+                        ensure!(control.live(), "已停止，尚未生成报告");
+                        update(req, |cat| cat.finish_analysis(&task, frame.as_ref()))?;
+                    }
+                    if i % 10 == 0 {
+                        emit(i as u64 + 1);
+                    }
+                }
+                ensure!(control.live(), "已停止，尚未生成报告");
+            }
+            return update(req, |cat| {
+                Ok(to_value(cat.trial_report(trial_id, &profile)?)?)
+            });
+        }
+        _ => {}
+    }
     if action == "analysis_edit" {
         return update(req, |cat| {
             Ok(to_value(cat.review_analysis(op()?, &value(req, "edit")?)?)?)
@@ -126,6 +281,25 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
         });
     }
     let query: Query = value(req, "query")?;
+    if action == "vision_selection" {
+        let selected: Vec<Revision> = value(req, "selected")?;
+        return update(req, |cat| {
+            Ok(to_value(
+                cat.vision_selection(&query, &profile, &selected)?,
+            )?)
+        });
+    }
+    if action == "vision_swap" {
+        let selected: Vec<Revision> = value(req, "selected")?;
+        return update(req, |cat| {
+            Ok(to_value(cat.vision_swap(
+                &query,
+                &profile,
+                field(req, "snapshot_id")?,
+                &selected,
+            )?)?)
+        });
+    }
     if action == "analyze" {
         let control = Progress::begin(field(req, "session")?, op()?)?;
         let rows = update(req, |cat| {
@@ -182,10 +356,25 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
     } else {
         ensure!(action == "suggestions", "未知分析命令")
     }
-    let mut data = update(req, |cat| Ok(to_value(cat.suggestions(&query, &profile)?)?))?;
+    let mut data = update(req, |cat| {
+        Ok(to_value(cat.vision_candidates(&query, &profile)?)?)
+    })?;
     data["backend"] = json!(name);
     data["model_id"] = json!(profile.model_id);
     Ok(data)
+}
+
+#[test]
+fn late_preview_after_skipping_does_not_discard_the_next_group() -> Result<()> {
+    let mut cache = BlindPreviews::default();
+    for (g, a) in [("current", "1"), ("previous", "2"), ("current", "3")] {
+        cache.remember(
+            &json!({"trial_id":"t","group_id":g,"asset_id":a,"asset_rev":1}),
+            id(),
+        )?;
+    }
+    assert_eq!(cache.groups.front().unwrap().revisions.len(), 2);
+    Ok(())
 }
 
 #[test]

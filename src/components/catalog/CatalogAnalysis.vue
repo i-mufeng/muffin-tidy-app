@@ -1,7 +1,26 @@
 <template>
   <section id="catalog-analysis" ref="screen" class="lib-screen">
     <AnalysisCompare v-if="pair" :pair="pair" :blind="blind" @back="closeCompare" @prefer="prefer" />
-    <div v-show="!pair" class="lib-sheet lib-stack analysis">
+    <div v-if="scope" class="lib-sheet lib-stack analysis">
+      <div class="lib-row">
+        <h1>跨页候选 · 仅已勾选的 {{ count }} 项</h1>
+        <button class="lib-tail" @click="closeScope">返回完整分组</button>
+      </div>
+      <p class="lib-muted">按原分组划分，仅在已选范围内产生候选。不会补入未勾选的成员，不改变人工分组。</p>
+      <section v-for="(g, i) in scope" :key="g.group_id" class="lib-box lib-stack">
+        <h2>第 {{ i + 1 }} 组 · 入围 {{ g.candidates.length }} / {{ g.members.length }}</h2>
+        <div class="members">
+          <article v-for="card in g.members" :key="card.asset.asset_id" class="member" :class="{ candidate: card.selection }">
+            <span class="thumb"><CatalogPhoto :asset="card.asset" /></span>
+            <p class="lib-text">{{ card.asset.members[0]?.name }}</p>
+            <span v-if="card.selection" class="lib-good">候选 {{ g.candidates.indexOf(card.asset.asset_id) + 1 }} · {{ card.selection }}</span>
+            <span v-else>{{ card.excluded || "未入围" }}</span>
+            <p class="lib-muted">{{ card.reason }}</p>
+          </article>
+        </div>
+      </section>
+    </div>
+    <div v-else v-show="!pair" class="lib-sheet lib-stack analysis">
       <header class="lib-stack">
         <div class="lib-row">
           <h1>相似与评分</h1>
@@ -32,6 +51,7 @@
         <p class="lib-muted">
           按设备、拍摄时间和画面相似度分组。缓存仅供参考，不能证明原件当前完好。
           建议不会改动原件、星级或筛选决定，也不会上传照片。回到「浏览照片」可按原顺序查看。
+          已显示建议的拍摄事件不能再用于独立盲评。
         </p>
       </header>
 
@@ -45,7 +65,7 @@
             <div><dt>漏选反馈</dt><dd>{{ evaluation.missed_matches }} 次</dd></div>
           </dl>
           <p class="lib-muted">
-            只使用明确选择的偏好。勾选盲评后再选照片，整次拍摄会留给评估。
+            此处为旧版偏好评估。看过建议再选仅作反馈，隐藏分数不会恢复独立资格。新样本请先从「全组盲评」冻结。
             每对照片首次选择的用途固定。至少需要 3 个训练事件和 2 个盲评事件，且盲评命中数超过规则，才能启用个性化排序。
           </p>
           <dl v-if="evaluation.candidate_id" class="lib-metrics">
@@ -86,13 +106,14 @@
             </div>
           </div>
           <div v-if="!blind" class="lib-row">
+            <button :disabled="lib.busy || !count" @click="showScope">仅看勾选范围</button>
             <button :disabled="lib.busy || count < 2" @click="edit('merge')">合为一组</button>
             <button :disabled="lib.busy || !count" @click="edit('split')">各自拆出</button>
             <button :disabled="lib.busy || !count" @click="edit('reset')">恢复自动分组</button>
             <button class="lib-tail" :disabled="lib.busy || count < 2" @click="edit('false_match')">反馈错误合组</button>
             <button :disabled="lib.busy || count < 2" @click="edit('missed_match')">反馈漏选</button>
           </div>
-          <small v-else class="lib-muted">已隐藏建议分、文件名与代表图。勾选两张后随机安排左右位置。</small>
+          <small v-else class="lib-muted">已隐藏建议分、文件名与代表图，随机安排左右位置。仅作反馈，不作为全组盲评。</small>
         </div>
 
         <div class="sets">
@@ -100,10 +121,21 @@
             <div class="lib-row">
               <h2>第 {{ offset + index + 1 }} 组 · {{ group.members.length }} 项</h2>
               <span v-if="!blind && group.manual" class="lib-good">人工分组</span>
+              <template v-if="!blind">
+                <span>候选 {{ group.candidates.length }} / {{ group.members.length }}</span>
+                <span v-if="group.unscored" class="lib-warning">{{ group.unscored }} 项需人工看</span>
+                <span v-if="group.review_hint" class="lib-muted">适合复评</span>
+                <button v-if="group.candidates.length && group.candidates.length < group.members.length" :disabled="lib.busy"
+                  @click="fold(group)">{{ compact.has(group.snapshot_id) ? "展开原组" : "仅看候选" }}</button>
+                <button v-if="swaps.has(group.snapshot_id)" :disabled="lib.busy" @click="swap(group)">恢复算法候选</button>
+              </template>
+            </div>
+            <div v-if="!blind && swaps.has(group.snapshot_id)" class="lib-muted">
+              人工优先 {{ swaps.get(group.snapshot_id)?.selected.length }} 项 · 其余自动补位。仅本页会话，不计入算法成绩。
             </div>
             <div class="members">
-              <article v-for="(card, i) in group.members" :key="card.asset.asset_id" class="member"
-                :class="{ marked: chosen.has(card.asset.asset_id) }">
+              <article v-for="(card, i) in displayed(group)" :key="card.asset.asset_id" class="member"
+                :class="{ marked: chosen.has(card.asset.asset_id), candidate: !blind && card.selection }">
                 <label>
                   <span class="thumb"><CatalogPhoto :asset="card.asset" /></span>
                   <span class="lib-row caption">
@@ -115,11 +147,22 @@
                 <template v-if="!blind">
                   <div class="lib-row">
                     <strong>{{ card.score === null ? "暂无评分" : card.score.toFixed(1) + " 分" }}</strong>
-                    <span v-if="group.representative === card.asset.asset_id && group.members.length > 1" class="lib-good">代表图</span>
+                    <span v-if="group.pinned_id === card.asset.asset_id" class="lib-good">手动固定</span>
+                    <span v-else-if="group.representative === card.asset.asset_id && group.members.length > 1" class="lib-good">代表图</span>
                     <button v-if="group.members.length > 1" class="lib-tail" :disabled="lib.busy"
                       @click="edit('pin', group.members.map(m => m.asset), card.asset.asset_id)">固定代表图</button>
                   </div>
                   <small class="lib-muted">{{ card.reason }}</small>
+                  <div v-if="card.technical_score != null && card.technical_score !== card.score" class="lib-muted">
+                    技术分 {{ card.technical_score.toFixed(1) }}
+                  </div>
+                  <div class="lib-row">
+                    <small v-if="card.selection" class="lib-good">候选 {{ group.candidates.indexOf(card.asset.asset_id) + 1 }} · {{ card.selection }}</small>
+                    <small v-else class="lib-muted">{{ card.excluded || "未入围" }}</small>
+                    <button v-if="group.members.length > 1 && !card.excluded && !card.duplicate_of" class="lib-tail"
+                      :disabled="lib.busy || (!forced(group,card.asset) && (swaps.get(group.snapshot_id)?.selected.length ?? 0) >= 4)"
+                      @click="swap(group,card.asset)">{{ forced(group,card.asset) ? "取消优先" : "优先换入" }}</button>
+                  </div>
                 </template>
               </article>
             </div>
@@ -135,6 +178,7 @@
 import { computed, nextTick, onMounted, ref, shallowRef } from "vue";
 import { useCatalogStore } from "../../stores/catalog";
 import { filters, keyOf, type Asset } from "../../lib/catalog";
+import type { CandidateGroup as Group } from "../../lib/vision";
 import AnalysisCompare from "./AnalysisCompare.vue";
 import CatalogPhoto from "./CatalogPhoto.vue";
 
@@ -142,10 +186,6 @@ interface Evaluation {
   preferences: number; elapsed_ms: number; false_matches: number; missed_matches: number;
   training_events: number; held_out_events: number; comparisons: number; baseline_hits: number; model_hits: number;
   eligible: boolean; active: boolean; has_models: boolean; candidate_id: string | null;
-}
-interface Group {
-  group_id: string; representative: string; manual: boolean;
-  members: { asset: Asset; score: number | null; reason: string; cached: boolean }[];
 }
 const backends = { cpu: "CPU", gpu: "GPU", cpu_fallback: "GPU 不可用，已切回 CPU" };
 interface Suggestions {
@@ -173,9 +213,54 @@ const pair = shallowRef<Asset[] | null>(null);
 const screen = ref<HTMLElement>();
 const toolbar = ref<HTMLElement>();
 let position = 0;
+const scope = shallowRef<Group[]>();
+function showScope() {
+  return lib.run("核对跨页勾选", async () => {
+    const selected = [...chosen.value.values()].map(keyOf);
+    scope.value = await lib.call<Group[]>("vision_selection", {
+      ...options(0), selected,
+    });
+    position = screen.value?.scrollTop ?? 0;
+    screen.value?.scrollTo(0, 0);
+    await lib.refreshStats();
+  });
+}
+function closeScope() {
+  scope.value = undefined;
+  void nextTick(() => screen.value?.scrollTo(0, position));
+}
+const compact = ref(new Set<string>());
+const swaps = ref(new Map<string, { selected: Asset[]; group: Group }>());
+function fold(g: Group) {
+  if (compact.value.has(g.snapshot_id)) compact.value.delete(g.snapshot_id);
+  else compact.value.add(g.snapshot_id);
+}
+function displayed(g: Group) {
+  return !blind.value && compact.value.has(g.snapshot_id)
+    ? g.members.filter(m => g.candidates.includes(m.asset.asset_id)) : g.members;
+}
+function forced(g: Group, a: Asset) {
+  return swaps.value.get(g.snapshot_id)?.selected.some(item => item.asset_id === a.asset_id);
+}
+function swap(g: Group, a?: Asset) {
+  return lib.run("核对本组候选", async () => {
+    const prev = swaps.value.get(g.snapshot_id)?.selected ?? [];
+    const selected = !a ? [] : forced(g, a) ? prev.filter(item => item.asset_id !== a.asset_id) : [...prev, a];
+    if (!selected.length) {
+      swaps.value.delete(g.snapshot_id);
+    } else {
+      const group = await lib.call<Group>("vision_swap", {
+        ...options(offset.value), snapshot_id: g.snapshot_id, selected: selected.map(keyOf),
+      });
+      swaps.value.set(g.snapshot_id, { selected, group });
+      await lib.refreshStats();
+    }
+    compact.value.delete(g.snapshot_id);
+  });
+}
 const groups = computed(() => {
   const page = result.value?.groups ?? [];
-  if (!blind.value) return page;
+  if (!blind.value) return page.map(g => swaps.value.get(g.snapshot_id)?.group ?? g);
   return page.map(g => ({ ...g, members: [...g.members].sort((a,b) => a.asset.asset_id.localeCompare(b.asset.asset_id)) }));
 });
 
@@ -204,9 +289,14 @@ function options(start: number) {
 async function read(start: number, data?: Suggestions) {
   const next = data ?? await lib.call<Suggestions>("suggestions", options(start));
   if (next.total <= start && start > 0) return read(0);
-  if (result.value?.seq !== next.seq || result.value.backend !== next.backend) chosen.value.clear();
+  if (result.value?.seq !== next.seq || result.value.backend !== next.backend || result.value.analyzed !== next.analyzed) {
+    chosen.value.clear();
+    swaps.value.clear();
+    compact.value.clear();
+  }
   result.value = next;
   offset.value = start;
+  await lib.refreshStats();
 }
 function refresh(start = 0) {
   return lib.run("读取相似分组", async () => {
@@ -277,6 +367,7 @@ onMounted(() => { void refresh(); });
 .multiple { grid-column: 1 / -1; }
 .set:not(.multiple) .members { display: block; }
 .member { background: var(--bg-card); padding: 8px; border: var(--line); border-radius: 8px; }
+.member.candidate { box-shadow: inset 0 3px var(--accent); }
 .member.marked { border-color: var(--accent); }
 .member .lib-row { gap: 5px; }
 .thumb { display: block; aspect-ratio: 4 / 3; overflow: hidden; border-radius: 5px; }

@@ -40,6 +40,13 @@ struct Grant {
 struct Registry {
     grants: VecDeque<Grant>,
     current: Option<Session>,
+    upgrade: Option<Upgrade>,
+}
+struct Upgrade {
+    token: String,
+    root: String,
+    media: String,
+    digest: String,
 }
 struct Session {
     token: String,
@@ -48,6 +55,7 @@ struct Session {
     exports: HashMap<String, String>,
     protecting: std::collections::HashSet<String>,
     playback: VecDeque<Arc<motion::Playback>>,
+    blind: analysis::BlindPreviews,
 }
 struct FrozenEdits {
     generation: u64,
@@ -286,9 +294,21 @@ impl Registry {
     }
     fn start(&mut self, action: &str, req: &Value) -> Result<Value> {
         ensure!(self.current.is_none(), "请先关闭已打开的图库");
+        let previous = self.upgrade.take();
         let root = self.dir(req, "root")?;
         let media = self.dir(req, "media")?;
-        let cat = if action == "restore" {
+        let cat = if req.get("upgrade_token").is_some() {
+            let plan = previous.context("升级确认已过期，请重新打开")?;
+            ensure!(
+                action == "open"
+                    && !value::<bool>(req, "create")?
+                    && field(req, "upgrade_token")? == plan.token
+                    && field(req, "root")? == plan.root
+                    && field(req, "media")? == plan.media,
+                "图库选择已变更，请重新核对升级信息"
+            );
+            Catalog::open_upgrading(&root, &media, &plan.digest)?
+        } else if action == "restore" {
             Catalog::restore(
                 &self.dir(req, "backup")?,
                 field(req, "digest")?,
@@ -298,6 +318,18 @@ impl Registry {
             )?
         } else if value(req, "create")? {
             Catalog::create(&root, &media)?
+        } else if let Some(plan) = Catalog::probe_upgrade(&root, &media)? {
+            let token = id();
+            self.upgrade = Some(Upgrade {
+                token: token.clone(),
+                root: field(req, "root")?.into(),
+                media: field(req, "media")?.into(),
+                digest: plan.digest,
+            });
+            return Ok(
+                json!({"upgrade":{"token":token,"from_version":plan.from_version,
+                "to_version":plan.to_version,"library_id":plan.library_id,"change_seq":plan.change_seq}}),
+            );
         } else {
             Catalog::open(&root, &media)?
         };
@@ -310,6 +342,7 @@ impl Registry {
             exports: HashMap::new(),
             protecting: Default::default(),
             playback: VecDeque::new(),
+            blind: Default::default(),
         });
         Ok(info)
     }
@@ -318,6 +351,13 @@ impl Registry {
         let action = field(req, "action")?;
         match action {
             "open" | "restore" => return self.start(action, req),
+            "cancel_upgrade" => {
+                let token = field(req, "upgrade_token")?;
+                if self.upgrade.as_ref().is_some_and(|u| u.token == token) {
+                    self.upgrade = None;
+                }
+                return Ok(Value::Null);
+            }
             "verify" => {
                 return Ok(to_value(Catalog::verify_snapshot(
                     &self.dir(req, "backup")?,
@@ -538,7 +578,8 @@ fn dispatch(app: tauri::AppHandle, req: Value, pending: Option<Progress>) -> Res
     };
     match field(&req, "action")? {
         name @ ("analyze" | "analysis_edit" | "analysis_train" | "suggestions"
-        | "analysis_crop") => analysis::handle(&req, name, notify),
+        | "analysis_crop" | "vision_swap" | "vision_selection" | "trial_open"
+        | "trial_list" | "trial_choice" | "trial_report") => analysis::handle(&req, name, notify),
         name if name.starts_with("protect_") => protection::handle(&req, name),
         name if name.starts_with("publish_") || name == "publications" => {
             immich::handle(&mut *state()?, &req, name, pending)

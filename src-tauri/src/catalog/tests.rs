@@ -154,3 +154,98 @@ fn stale_directory_tokens_require_a_new_picker_selection() -> Result<()> {
     assert!(reg.dir(&g, "token").is_err());
     Ok(())
 }
+
+#[test]
+fn offline_trial_requires_all_previews_and_freezes_a_real_cpu_report() -> Result<()> {
+    let root = tempdir()?;
+    let media = tempdir()?;
+    let source = tempdir()?;
+    for i in 0..5u8 {
+        let frame =
+            image::RgbImage::from_fn(144, 96, |x, y| image::Rgb([x as u8, y as u8, i * 40]));
+        frame.save(source.path().join(format!("still-{i}.jpg")))?;
+    }
+    let mut reg = Registry::default();
+    let index = reg.grant(root.path())?;
+    let originals = reg.grant(media.path())?;
+    let src = reg.grant(source.path())?;
+    let mut request = json!({"action":"open","create":true,"root":index["token"],"media":originals["token"],"upgrade_token":"expired"});
+    assert!(reg.call(request.clone()).is_err());
+    request.as_object_mut().unwrap().remove("upgrade_token");
+    let session = reg.call(request)?["session"].clone();
+    let batch = reg.call(
+        json!({"action":"inventory","session":session,"operation_id":id(),
+        "source":src["token"],"include_hidden":false,"include_unknown":false}),
+    )?;
+    reg.call(
+        json!({"action":"import","session":session,"source":src["token"],
+        "operation_id":id(),"batch_id":batch["batch_id"]}),
+    )?;
+    let page = json!({"action":"page","session":session,"query":{"filter":"all","limit":48}});
+    let before = reg.call(page.clone())?;
+    let members = before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            json!({
+                "asset_id":a["asset_id"],"asset_rev":a["asset_rev"],"decision_rev":a["decision_rev"]
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(members.len(), 5);
+    *state()? = reg;
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(mut registry) = state() {
+                *registry = Registry::default();
+            }
+        }
+    }
+    let _cleanup = Cleanup;
+    let run = |action: &str, mut req: Value| {
+        req["action"] = json!(action);
+        req["session"] = session.clone();
+        req["operation_id"] = json!(id());
+        analysis::handle(&req, action, |_| {})
+    };
+    let trial = run(
+        "trial_open",
+        json!({"plan":{"seq":before["seq"],"split":"dev","groups":[members]}}),
+    )?;
+    let group = &trial["groups"][0];
+    let chosen = &members[1]["asset_id"];
+    let choice = json!({"choice":{"trial_id":trial["trial_id"],"group_id":group["group_id"],
+        "action":"choose","first":chosen,"acceptable":[],"required":[chosen],"seq":trial["seq"],"elapsed_ms":410}});
+    let suggestions = json!({"query":page["query"],"profile":"cpu"});
+    assert!(run("suggestions", suggestions.clone()).is_err());
+    for member in &members {
+        assert!(run("trial_choice", choice.clone()).is_err());
+        let image = run(
+            "analysis_crop",
+            json!({"trial_id":trial["trial_id"], "group_id":group["group_id"],
+            "x":0.5,"y":0.5,"zoom":1,"asset_id":member["asset_id"],"asset_rev":member["asset_rev"]}),
+        )?;
+        assert!(image
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/jpeg")));
+    }
+    let sealed = run("trial_choice", choice)?;
+    assert_eq!(sealed["state"], "sealed");
+    let req = json!({"trial_id":trial["trial_id"]});
+    let report = run("trial_report", req.clone())?;
+    assert_eq!(report["compressed_hit_at_four"]["total"], 1);
+    assert_eq!(report["unscored"], 0);
+    assert_eq!(report, run("trial_report", req)?);
+    let result = run("suggestions", suggestions)?;
+    assert_eq!(result["analyzed"], 5);
+    assert!(!result["groups"][0]["snapshot_id"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    let after = state()?.call(page)?;
+    assert_eq!(before["items"], after["items"]);
+    assert_eq!(after["seq"], result["seq"]);
+    Ok(())
+}

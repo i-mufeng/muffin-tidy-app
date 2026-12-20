@@ -8,7 +8,7 @@ export interface Target {
   target_id: string; repo_id: string; tool_version: string;
   destination: { Disk: string } | { Rest: string };
   state: string; failure: string | null; settings: Settings; last_verified: number | null; last_attempt: number | null;
-  independent: boolean; pending_files: number; pending_decisions: number; attempts: number; next_due: number;
+  independent: boolean; pending_changes: boolean; pending_files: number; pending_decisions: number; attempts: number; next_due: number;
   latest: Card | null; history: Generation[];
 }
 export interface Gap { file_id: string; sha256: string; bytes: number; asset_ids: string[] }

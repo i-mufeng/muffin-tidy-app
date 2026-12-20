@@ -3,12 +3,12 @@ import { defineStore } from "pinia";
 import {
   cancelCatalog, catalogCall, filters, keyOf, sameVersion,
   type Action, type Asset, type AssetKey, type Change, type Filter, type Page,
-  type Progress, type Query, type Receipt, type Session, type Stats, type View, type Workset,
+  type Progress, type Query, type Receipt, type Session, type Upgrade, type Stats, type View, type Workset,
 } from "../lib/catalog";
 
 export const PAGE_SIZE = 48;
 const initialView = (): View => ({ filter: "all", sort: "newest", offset: 0, focus_id: null });
-type Panel = "browse" | "intake" | "export" | "backup" | "merge" | "lightbox" | "analysis" | "publish" | "protection" | "inbox";
+type Panel = "browse" | "intake" | "export" | "backup" | "merge" | "lightbox" | "analysis" | "trials" | "publish" | "protection" | "inbox";
 type Write = { operation_id: string; changes: Change[] } | { operation_id: string; original_id: string };
 interface Checked extends AssetKey { name: string; members: Asset["members"]; state: string }
 
@@ -28,6 +28,7 @@ export const useCatalogStore = defineStore("catalog", () => {
   const page = shallowRef<Page | null>(null);
   const view = ref<View>(initialView());
   const focused = computed(() => page.value?.items.find(a => a.asset_id === view.value.focus_id));
+  const blindDraft = ref<{ event: number; members: Checked[] }[]>([]);
   const checked = ref(new Map<string, Checked>());
   const current = computed(() => checked.value.size ? [...checked.value.values()] :
     focused.value ? [keyOf(focused.value)] : []);
@@ -73,7 +74,7 @@ export const useCatalogStore = defineStore("catalog", () => {
       }
     }
   }
-  async function intake<T>(action: "inventory" | "import" | "analyze" | "receive_batch" | "portable_receive" | "portable_browse", args: Record<string, unknown>) {
+  async function intake<T>(action: "inventory" | "import" | "analyze" | "trial_report" | "receive_batch" | "portable_receive" | "portable_browse", args: Record<string, unknown>) {
     if (cancellable.value || !task.value) throw new Error("正在处理其他任务");
     cancellable.value = crypto.randomUUID();
     try { return await call<T>(action, { ...args, operation_id: cancellable.value }); }
@@ -162,8 +163,14 @@ export const useCatalogStore = defineStore("catalog", () => {
     }
   }
   async function connect(action: "open" | "restore", args: Record<string, unknown>) {
+    let upgrade: Upgrade | undefined;
     await run(action === "open" ? "打开图库" : "恢复并核验原件", async () => {
-      session.value = await catalogCall<Session>(action, args);
+      const response = await catalogCall<Session | { upgrade: Upgrade }>(action, args);
+      if ("upgrade" in response) {
+        upgrade = response.upgrade;
+        return;
+      }
+      session.value = response;
       let saved: View | null = null;
       try { saved = await call<View | null>("view"); }
       catch { notice.value = "无法读取上次位置，已从首页打开。"; }
@@ -175,6 +182,7 @@ export const useCatalogStore = defineStore("catalog", () => {
       await refreshStats();
     });
     if (session.value && workset.value && !error.value) panel.value = "intake";
+    return upgrade;
   }
   async function leave() {
     if (busy.value) {
@@ -189,6 +197,7 @@ export const useCatalogStore = defineStore("catalog", () => {
       page.value = null;
       stats.value = null;
       view.value = initialView();
+      blindDraft.value = [];
       checked.value.clear();
       conflicts.value = [];
       history.value = [];
@@ -316,7 +325,7 @@ export const useCatalogStore = defineStore("catalog", () => {
   }
   return {
     active, session, workset, worksetBatches, panel, task, notice, error, progress, stopping, stats, busy, loading,
-    page, view, focused, current, conflicts, history, pending, saving, processing, checked,
+    page, view, focused, current, conflicts, history, pending, saving, processing, checked, blindDraft,
     enter, call, reportProgress, cancellable, stop, intake, run, refreshStats, saveView, focus, query, load, connect, leave,
     navigate, check, reconcile, drain, accepts, decide, undo, discardPending,
   };

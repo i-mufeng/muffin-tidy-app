@@ -5,7 +5,7 @@
         :disabled="lib.busy" @click="switchTab(item.id)">{{ item.label }}</button>
       <span v-if="lib.stats" class="lib-muted lib-tail">
         {{ lib.stats.assets }} 组 · {{ lib.stats.files }} 件
-        <span v-if="lib.stats.pending_backup || lib.stats.pending_decisions" class="lib-warning"> · 有变更未封入本地快照</span>
+        <span v-if="lib.stats.pending_changes || lib.stats.pending_backup || lib.stats.pending_decisions" class="lib-warning"> · 有变更未封入本地快照</span>
       </span>
     </nav>
     <div v-if="lib.stats?.unassembled" class="lib-row lib-status lib-warning">
@@ -41,6 +41,7 @@
     <CatalogExport v-else-if="lib.panel === 'export'" />
     <CatalogBackup v-else-if="lib.panel === 'backup'" />
     <CatalogInbox v-else-if="lib.panel === 'inbox'" />
+    <CatalogTrials v-else-if="lib.panel === 'trials'" />
     <CatalogAnalysis v-else-if="lib.panel === 'analysis'" />
     <CatalogPublish v-else-if="lib.panel === 'publish'" />
     <CatalogProtection v-else-if="lib.panel === 'protection'" />
@@ -57,6 +58,7 @@ import CatalogBrowse from "../components/catalog/CatalogBrowse.vue";
 import CatalogIntake from "../components/catalog/CatalogIntake.vue";
 import CatalogExport from "../components/catalog/CatalogExport.vue";
 import CatalogBackup from "../components/catalog/CatalogBackup.vue";
+import CatalogTrials from "../components/catalog/CatalogTrials.vue";
 import CatalogAnalysis from "../components/catalog/CatalogAnalysis.vue";
 import CatalogInbox from "../components/catalog/CatalogInbox.vue";
 import CatalogPublish from "../components/catalog/CatalogPublish.vue";
@@ -67,7 +69,7 @@ import "../components/catalog/catalog.css";
 const lib = useCatalogStore();
 const tabs = computed(() => [
   { id: "browse", label: "浏览照片" }, { id: "intake", label: lib.workset ? "迁入工作集" : "接收原件" },
-  { id: "inbox", label: "无线收件箱" }, { id: "analysis", label: "相似与评分" },
+  { id: "inbox", label: "无线收件箱" }, { id: "trials", label: "全组盲评" }, { id: "analysis", label: "相似与评分" },
   { id: "export", label: "本地导出" },
   { id: "publish", label: "发布到 Immich" }, { id: "backup", label: "备份与核验" },
   { id: "protection", label: "自动保护" },

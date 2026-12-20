@@ -4,8 +4,9 @@ import type { useProjectStore } from "../stores/project";
 
 export type Workset = ReturnType<ReturnType<typeof useProjectStore>["snapshotWorkset"]>;
 export interface Folder { token: string; path: string }
+export interface Upgrade { token: string; library_id: string; change_seq: number; from_version: number; to_version: number }
 export interface Session { session: string; library_id: string; epoch: string; root: string; media: string; change_seq: number }
-export interface Stats { files: number; assets: number; change_seq: number; source_errors: number; pending_backup: number; pending_decisions: number; incomplete: number; device_unverified: number; unassembled: number; last_snapshot: Snapshot | null }
+export interface Stats { exposure_seq: number; charge_seq: number; pending_changes: boolean; files: number; assets: number; change_seq: number; source_errors: number; pending_backup: number; pending_decisions: number; incomplete: number; device_unverified: number; unassembled: number; last_snapshot: Snapshot | null }
 export interface Inventory {
   batch_id: string; enumeration_complete: boolean; candidates: number; excluded: number;
   unknown: number; errors: number; upper_bytes: number; largest_bytes: number;
@@ -47,7 +48,7 @@ export interface ExportPlan {
   entries: { asset_id: string; role: string; name: string; relative_target: string; existing: boolean }[];
 }
 export interface ExportResult { copied: number; existing: number; errors: string[] }
-export interface Snapshot { generation_id: string; digest: string; files: number; through_seq: number; path: string }
+export interface Snapshot { exposure_seq: number; charge_seq: number; generation_id: string; digest: string; files: number; through_seq: number; path: string }
 export interface Progress { session: string; operation_id: string; current: number }
 
 export function catalogCall<T>(action: string, args: Record<string, unknown> = {}, session?: string): Promise<T> {

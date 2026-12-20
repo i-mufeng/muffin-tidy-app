@@ -5,6 +5,11 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || "playwright")
 const browser = await chromium.launch({ headless: true });
 const page = await browser.newPage({ viewport: { width: 1120, height: 740 } });
 const errors = [];
+const outbound = [];
+page.on("request", req => {
+  const u = new URL(req.url());
+  if (["http:", "https:"].includes(u.protocol) && !["localhost","127.0.0.1"].includes(u.hostname)) outbound.push(u.origin);
+});
 page.on("pageerror", error => errors.push(error.message));
 page.setDefaultTimeout(8000);
 try {
@@ -18,6 +23,8 @@ try {
       members: [{ name: i + ".jpg", bytes: 1234, role: i === 2 ? "video" : "photo", ordinal: 0, owner_ext: "", file_id: "f" + i }],
     }));
     const image = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>');
+    const burst = Array.from({ length: 5 }, (_, i) => ({ ...assets[13], asset_id: "a" + (13+i),
+      members: [{ ...assets[13].members[0], name: (13+i)+".jpg", file_id: "f"+(13+i) }] }));
     let seq = 7, nonce = 0, stop, paused = false, first = true, analyzed = false;
     const stats = { preferences: 0, elapsed_ms: 0, false_matches: 0, missed_matches: 0,
       training_events: 3, held_out_events: 2, comparisons: 2, baseline_hits: 1, model_hits: 2,
@@ -28,6 +35,17 @@ try {
         group_id: "g" + i, manual: false, representative: asset.asset_id,
         members: i ? [card(asset, i)] : [card(assets[0], 0), card(asset, 1)],
       }));
+      all[12].members = burst.map((asset, i) => card(asset, i));
+      for (const g of all) {
+        g.snapshot_id = g.group_id + "-" + seq;
+        g.candidates = analyzed ? g.members.slice(0,4).map(m => m.asset.asset_id) : [];
+        g.pinned_id = g.group_id === "g12" ? "a14" : null;
+        g.unscored = analyzed ? 0 : g.members.length;
+        g.members.forEach(m => {
+          m.selection = g.candidates.includes(m.asset.asset_id) ? "技术首选" : null;
+          m.excluded = analyzed ? null : "请先分析";
+        });
+      }
       if (r.query.filter !== "all" || r.query.focus_id || r.query.seq !== undefined) throw new Error("筛选范围错误");
       return { seq, total: all.length, analyzed: analyzed ? 14 : 0, unavailable: analyzed ? 0 : 14, paused,
         groups: all.slice(r.query.offset, r.query.offset + r.query.limit), evaluation: { ...stats },
@@ -47,6 +65,21 @@ try {
       if (r.action === "page") return { seq, items: assets, total: 14, offset: 0, review: 0, selected: 0, focus_id: "a1" };
       if (r.action === "preview") return image;
       if (r.action === "suggestions") return suggestions(r);
+      if (r.action === "vision_selection") {
+        const ids = new Set(r.selected.map(a => a.asset_id));
+        return suggestions({ ...r, query: { ...r.query, offset: 0, limit: 13 } }).groups
+          .map(g => ({ ...g, members:g.members.filter(m => ids.has(m.asset.asset_id)), candidates:g.candidates.filter(id => ids.has(id)) }))
+          .filter(g => g.members.length);
+      }
+      if (r.action === "vision_swap") {
+        const group = suggestions(r).groups.find(g => g.snapshot_id === r.snapshot_id);
+        if (!group || !r.selected.length || r.selected.length > 4) throw new Error("候选范围错误");
+        const ids = r.selected.map(a => a.asset_id);
+        group.candidates = [...new Set([...ids, ...group.candidates])].slice(0,4);
+        for (const m of group.members) m.selection = ids.includes(m.asset.asset_id) ? "人工选择" :
+          group.candidates.includes(m.asset.asset_id) ? "技术首选" : null;
+        return group;
+      }
       if (r.action === "analyze") {
         if (first) {
           first = false;
@@ -125,7 +158,26 @@ try {
   assert.ok(await btn("并排比较").isDisabled());
   await run("清空勾选");
 
-  await marked.first().check(); await run("下一页"); await marked.first().check();
+  assert.equal(await page.getByText("手动固定", { exact: true }).count(), 0);
+  await marked.first().check(); await run("下一页");
+  await page.getByText("手动固定", { exact: true }).waitFor();
+  await run("仅看候选");
+  assert.equal(await marked.count(), 4);
+  await run("展开原组");
+  assert.equal(await marked.count(), 5);
+  await btn("优先换入").last().click(); await idle();
+  assert.deepEqual((await log("vision_swap"))[0].selected, [{ asset_id: "a17", asset_rev: 1, decision_rev: 2 }]);
+  await run("上一页"); await run("下一页");
+  await page.getByText(/候选 1 · 人工选择/).waitFor();
+  await run("恢复算法候选");
+  assert.equal((await log("analysis_edit")).length, 1);
+  await marked.first().check();
+  await run("仅看勾选范围");
+  assert.deepEqual((await log("vision_selection"))[0].selected.map(a=>a.asset_id), ["a0","a13"]);
+  assert.equal(await page.locator("#catalog-analysis .member").count(), 2);
+  assert.doesNotMatch(await page.locator("#catalog-analysis").innerText(), /17\.jpg/);
+  await run("返回完整分组");
+  assert.equal((await log("analysis_edit")).length, 1);
   await run("合为一组");
   const merge = (await log("analysis_edit")).at(-1).edit;
   assert.equal(merge.action, "merge");
@@ -174,6 +226,7 @@ try {
   assert.deepEqual((await log("analysis_edit")).slice(-3).map(r => r.edit.action), ["activate", "rollback", "clear"]);
   assert.equal((await log("decide")).length, 0);
   assert.equal((await log("publish_plan")).length, 0);
+  assert.deepEqual(outbound, []);
   assert.deepEqual(errors, []);
   console.log("Catalog local analysis, blind comparison, pause and model lifecycle passed");
 } finally {

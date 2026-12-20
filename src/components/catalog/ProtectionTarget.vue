@@ -12,6 +12,7 @@
     <p v-if="target.failure" class="lib-warning">{{ failures[target.failure] || '任务未完成，请核对目标' }}。连续失败 {{ target.attempts }} 次。</p>
     <dl class="lib-metrics">
       <div><dt>未保护文件</dt><dd>{{ target.pending_files }}</dd></div>
+      <div v-if="target.pending_changes" class="lib-warning"><dt>图库记录</dt><dd>有未保护变更</dd></div>
       <div><dt>未保护决定</dt><dd>{{ target.pending_decisions }}</dd></div>
       <div><dt>当前可核验代次</dt><dd>{{ target.history.filter(h => h.phase === 'verified').length }}</dd></div>
     </dl>

@@ -139,6 +139,9 @@ fn run(
         let status = lookup(&session.catalog, target_id)?;
         if !force
             && (status.settings.interval_hours == 0
+                || (!status.pending_changes
+                    && status.latest.is_some()
+                    && status.state == "verified")
                 || status.next_due > chrono::Utc::now().timestamp())
         {
             return Ok(None);
@@ -350,7 +353,10 @@ pub(crate) fn start_scheduler(app: tauri::AppHandle) {
             targets
                 .into_iter()
                 .filter(|t| {
-                    t.state != "running" && t.settings.interval_hours > 0 && t.next_due <= now
+                    t.state != "running"
+                        && t.settings.interval_hours > 0
+                        && t.next_due <= now
+                        && (t.pending_changes || t.latest.is_none() || t.state != "verified")
                 })
                 .filter(|t| !session.protecting.contains(&t.target_id))
                 .map(|t| {

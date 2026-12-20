@@ -7,6 +7,8 @@
           <dl class="lib-metrics">
             <div><dt>已接收文件</dt><dd>{{ lib.stats.files }}</dd></div>
             <div><dt>最新变更序号</dt><dd>{{ lib.stats.change_seq }}</dd></div>
+            <div><dt>建议展示序号 / 已备份</dt><dd>{{ lib.stats.exposure_seq }} / {{ lib.stats.last_snapshot?.exposure_seq ?? 0 }}</dd></div>
+            <div><dt>费用序号 / 已备份</dt><dd>{{ lib.stats.charge_seq }} / {{ lib.stats.last_snapshot?.charge_seq ?? 0 }}</dd></div>
             <div><dt>未封入本地快照的文件</dt><dd>{{ lib.stats.pending_backup }}</dd></div>
             <div><dt>未封入本地快照的决定</dt><dd>{{ lib.stats.pending_decisions }}</dd></div>
             <div><dt>待核对或缺件</dt><dd>{{ lib.stats.incomplete }}</dd></div>
