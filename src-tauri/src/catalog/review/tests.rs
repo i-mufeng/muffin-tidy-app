@@ -215,6 +215,48 @@ fn synthetic_pilot_real_derivatives_and_replays() -> Result<()> {
     )?;
     assert_eq!(after["items"], before["items"]);
     let db = crate::vision::cache::review_path(&cache)?;
+    // An unavailable model-version write must not make an old verdict
+    // reappear when the sidecar recovers. Accounting remains independent.
+    // Also simulate failing to write a report for an unchanged provider.
+    for (action, expected) in [("DELETE", 7), ("INSERT", 9)] {
+        *transport::FAKE.lock().unwrap() = Some(fake);
+        let seed = preview(None, true)?;
+        confirm(&seed)?;
+        call("review_advance", advance(&seed))?;
+        assert_eq!(preview(None, false)?["calls"], 0);
+        let second_batch = call(
+            "review_preview",
+            json!({"seq":before["seq"],"query":{"filter":"all"},"profile":"cpu",
+            "groups":[{"selected":members[..2],"mode":"send","refresh":true},{"selected":members[2..],"mode":"send","refresh":true}]}),
+        )?;
+        confirm(&second_batch)?;
+        let sidecar = rusqlite::Connection::open(&db)?;
+        sidecar.execute_batch(&format!(
+            "CREATE TRIGGER block_change BEFORE {action} ON reports
+            BEGIN SELECT RAISE(ABORT, 'simulated cache write error'); END;"
+        ))?;
+        if action == "DELETE" {
+            *transport::FAKE.lock().unwrap() = Some(|n| {
+                let mut r = fake(n);
+                r.fingerprint = Some("changed".into());
+                r
+            });
+        }
+        let failed = call("review_advance", advance(&second_batch))?;
+        sidecar.execute_batch("DROP TRIGGER block_change")?;
+        drop(sidecar);
+        assert_eq!(failed["used_calls"], expected);
+        assert_eq!(failed["unknown_micro"], 0);
+        assert_eq!(preview(None, false)?["calls"], 1, "old model cache reused");
+        assert_eq!(failed["reserved_calls"], 0);
+        assert!(failed["note"].as_str().unwrap().contains("缓存写入失败"));
+        assert!(failed["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|job| job["result"].is_null()));
+        assert_eq!(CALLS.load(Ordering::SeqCst), expected);
+    }
     // Recovering or reverting the disposable database cannot promote a
     // previously unverified synthetics record into a paid approval.
     rusqlite::Connection::open(&db)?

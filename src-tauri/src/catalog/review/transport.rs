@@ -254,13 +254,14 @@ impl Work {
                 error,
             };
             let mut staged = None;
-            if allow {
-                if let (Some(db), Some(model)) = (&store, reply.model.as_deref()) {
-                    let _ = db.observe(model, reply.fingerprint.as_deref());
-                }
+            let mut cache_failed = false;
+            if let (true, Some(model)) = (allow, reply.model.as_deref()) {
+                cache_failed = !store
+                    .as_ref()
+                    .is_some_and(|db| db.observe(model, reply.fingerprint.as_deref()).is_ok());
             }
             if let (true, Some(db), Some(verdict), Some(model)) = (
-                allow && error.is_none(),
+                allow && !cache_failed && error.is_none(),
                 &store,
                 &outcome.verdict,
                 reply.model,
@@ -277,10 +278,19 @@ impl Work {
                 if db.stage(&row).is_ok() {
                     outcome.cache_digest = Some(row.receipt()?);
                     staged = Some(row);
+                } else {
+                    cache_failed = true;
                 }
             }
             let result = c.review_finish(&self.plan, &claim, &outcome, allow, at)?;
             drop(flags);
+            if cache_failed {
+                // The disposable DB may still contain the previous model's
+                // rows. Invalidate their receipts in the primary DB and
+                // withdraw unsent work, without losing the settled usage.
+                s.review.visible.clear();
+                c.review_clear(&id(), at)?;
+            }
             let accepted = matches!(result.state.as_str(), "ranked" | "abstained");
             if let Some(db) = store {
                 if let Some(wait) = reply.retry_after {
@@ -311,7 +321,13 @@ impl Work {
                     );
                 }
             }
-            status(s)
+            let mut view = status(s)?;
+            if cache_failed && view["note"].is_null() {
+                view["note"] = json!(
+                    "复评缓存写入失败，旧缓存已失效，未发送的组已停止。请核对费用后重新预演。"
+                );
+            }
+            Ok(view)
         })
     }
 }
