@@ -1,6 +1,6 @@
 name: Release
 
-# 推送形如 v0.2.1 的标签时触发：编译便携版单文件 exe 并发布 GitHub Release（不打安装包）
+# 手动运行只做完整构建及检查，即使选择了标签也不发布。
 on:
   push:
     tags:
@@ -8,20 +8,44 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  build:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: latest
+          bun-version: "1.5.0"
+
+      - name: Check application version
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches.Groups[1].Value
+          if (!$version -or $version -cne $tauri -or $version -cne $cargo) {
+            throw "Application version mismatch across package.json, Tauri and Cargo"
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Expected tag v$version"
+          }
+
+      - name: Check Node.js runtime
+        run: |
+          $version = node -p "process.versions.node"
+          if ($LASTEXITCODE -ne 0 -or [version]$version -lt [version]'22.12.0') {
+            throw "Browser tests require Node.js 22.12.0 or newer"
+          }
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -31,37 +55,75 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Install frontend dependencies
+      - name: Install locked frontend dependencies
         run: bun install --frozen-lockfile
 
       - name: Check frontend regressions
-        run: bun test tests/project-scan.test.ts tests/media-queue.test.ts
+        run: bun run test
+
+      - name: Install Chromium for the locked Playwright version
+        run: bunx playwright install chromium
+
+      - name: Check browser regressions
+        run: bun run test:browser
 
       - name: Check Rust regressions
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
 
-      - name: Build standalone executable (no installer)
+      # tauri.conf.json 的 beforeBuildCommand 会执行 bun run build（类型检查和前端构建）。
+      - name: Build frontend and standalone executable
         run: bun run tauri build --no-bundle -- --locked
 
-      - name: Stage & rename exe
-        shell: pwsh
+      - name: Verify Windows x64 executable
         run: |
-          $exe = "src-tauri/target/release/muffin-tidy-app.exe"
-          if (-not (Test-Path $exe)) {
-            $exe = (Get-ChildItem "src-tauri/target/release" -Filter *.exe |
-              Where-Object { $_.Name -notmatch 'build|deps' } | Select-Object -First 1).FullName
+          $exe = Get-Item -LiteralPath 'src-tauri/target/release/muffin-tidy-app.exe' -ErrorAction Stop
+          if ($exe -isnot [System.IO.FileInfo] -or $exe.Length -eq 0 -or
+              ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular nonempty application executable"
           }
-          if (-not $exe) { throw "未找到编译出的 exe" }
-          $out = "Muffin-Tidy-${{ github.ref_name }}-x64.exe"
-          Copy-Item $exe $out
-          "ASSET=$out" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $reader = [System.Reflection.PortableExecutable.PEReader]::new($exe.OpenRead())
+          try {
+            $headers = $reader.PEHeaders
+            if (!$headers.IsExe -or $headers.IsDll -or $headers.CoffHeader.Machine -ne 'Amd64' -or
+                $headers.PEHeader.Subsystem -ne 'WindowsGui') {
+              throw "Expected a Windows x64 GUI application"
+            }
+          } finally {
+            $reader.Dispose()
+          }
+
+      - name: Stage verified executable
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: src-tauri/target/release/muffin-tidy-app.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified application
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
         run: |
-          gh release create "${{ github.ref_name }}" "$env:ASSET" `
-            --title "Muffin Tidy ${{ github.ref_name }}" `
-            --notes "媒体文件整理工具 ${{ github.ref_name }} — 便携版单文件可执行程序（Windows x64，免安装，依赖系统自带的 WebView2，Win10/11 默认已有）。"
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?\z') {
+            throw "Expected a version tag such as v1.2.3 or v1.2.3-rc.1"
+          }
+          $asset = "Muffin-Tidy-$tag-x64.exe"
+          Copy-Item -LiteralPath 'muffin-tidy-app.exe' -Destination $asset -ErrorAction Stop
+          $flags = @()
+          if ($tag.Contains('-')) { $flags += '--prerelease' }
+          gh release create $tag $asset --repo $env:GITHUB_REPOSITORY --verify-tag @flags --title "Muffin Tidy $tag" --notes "媒体文件整理工具 $tag — Windows x64 便携版，运行需要 WebView2。"
