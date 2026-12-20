@@ -1,6 +1,6 @@
 <template>
   <Teleport to="body">
-    <Transition name="dlg">
+    <Transition name="dlg" @before-leave="deactivateModal">
       <div v-if="store.importOpen" class="overlay" @click.self="tryClose">
         <div ref="panel" class="panel" role="dialog" aria-modal="true" aria-labelledby="device-import-title" tabindex="-1" @keydown="onDialogKey">
           <div class="dlg-head">
@@ -51,7 +51,7 @@
           <div v-if="view === 'importing' && error" class="warn run-error" role="alert">{{ error }}</div>
           <div class="dlg-foot">
             <template v-if="view === 'browse'">
-              <span class="foot-hint">将复制设备内容到本机临时目录</span>
+              <span class="foot-hint">导入副本会留在本机临时目录，请另行导出备份。</span>
               <button class="btn ghost" @click="tryClose">取消</button>
             </template>
             <template v-else>
@@ -70,6 +70,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onBeforeUnmount } from "vue";
 import { invoke, Channel } from "@tauri-apps/api/core";
+import { deactivateModal } from "../composables/useModalFocus";
 import { useProjectStore } from "../stores/project";
 
 interface PortableEntry { name: string; id: string; is_folder: boolean; is_filesystem: boolean }
@@ -143,6 +144,7 @@ async function importDevice(device: PortableEntry) {
   finally { if (request === generation) loading.value = false; }
 }
 async function startImport(ids: string[], request: number) {
+  store.transferring = true;
   view.value = "importing";
   cancelling.value = false;
   progress.value = { phase: "counting", done_files: 0, total_files: 0, done_bytes: 0 };
@@ -155,17 +157,28 @@ async function startImport(ids: string[], request: number) {
     if (request !== generation) return;
     if (res.cancelled) { view.value = "browse"; error.value = null; return; }
     if (!res.file_count) { view.value = "browse"; error.value = "未复制到文件，请确认设备中有可访问的文件。"; return; }
+    store.transferring = false;
     await store.openImportedDirectory(res.temp_dir);
   } catch (e) {
     if (request === generation) { view.value = "browse"; error.value = "导入失败：" + String(e); }
-  } finally { cancelling.value = false; }
+  } finally {
+    if (request === generation) {
+      cancelling.value = false;
+      store.transferring = false;
+    }
+  }
 }
 async function cancelImport() {
-  if (cancelling.value) return;
+  if (cancelling.value || view.value !== "importing") return;
+  const request = generation;
   cancelling.value = true;
   error.value = null;
   try { await invoke("pd_cancel_import"); }
-  catch (e) { cancelling.value = false; error.value = "取消失败，请重试：" + String(e); }
+  catch (e) {
+    if (request !== generation || view.value !== "importing") return;
+    cancelling.value = false;
+    error.value = "取消失败，请重试：" + String(e);
+  }
 }
 function tryClose() {
   if (view.value === "importing") return;

@@ -3,7 +3,7 @@
     <!-- 左：上下文（首页=品牌 / 工作区=返回+目录） -->
     <div class="tb-left" data-tauri-drag-region>
       <template v-if="store.phase === 'ready'">
-        <button class="tb-back" @click="store.reset()" title="返回首页">
+        <button class="tb-back" @click="back" title="返回首页">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <path d="M10 3 L5 8 L10 13" fill="none" stroke="currentColor"
               stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -11,10 +11,10 @@
           返回
         </button>
         <nav class="breadcrumbs" aria-label="当前目录">
-          <button v-for="crumb in breadcrumbs" :key="crumb.path" class="crumb" :disabled="crumb.current || store.isScanning" @click="navigateTo(crumb.path)" :title="crumb.current ? '当前目录' : crumb.path">{{ crumb.label }}</button>
+          <button v-for="crumb in breadcrumbs" :key="crumb.path" class="crumb" :disabled="crumb.current || store.isScanning" @click="navigateTo(crumb.path)" :title="crumb.path">{{ crumb.label }}</button>
         </nav>
         <span class="tb-count">{{ store.exportableFiles.length }} 个媒体</span>
-        <button class="tb-refresh" :class="{ active: store.isRefreshing }" @click="handleRefresh" :title="store.isRefreshing ? '取消刷新' : '刷新目录'" :aria-label="store.isRefreshing ? '取消刷新' : '刷新目录'">
+        <button class="tb-refresh" :disabled="store.isCommitting" :class="{ active: store.isRefreshing }" @click="handleRefresh" :title="store.isRefreshing ? '取消刷新' : '刷新目录'" :aria-label="store.isRefreshing ? '取消刷新' : '刷新目录'">
           <svg v-if="store.isRefreshing" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="m4.5 4.5 7 7m0-7-7 7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
           <svg v-else viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M13 5.5A5.5 5.5 0 1 0 13.5 9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M10.5 5.5H13V3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
@@ -61,9 +61,9 @@
     </div>
 
     <Teleport to="body">
-      <Transition name="help-dialog">
+      <Transition name="help-dialog" @before-leave="deactivateModal">
         <div v-if="helpOpen" class="help-overlay" @click.self="helpOpen = false">
-          <section class="help-panel" role="dialog" aria-modal="true" aria-labelledby="help-title">
+          <section ref="panel" tabindex="-1" @keydown="trapFocus" class="help-panel" role="dialog" aria-modal="true" aria-labelledby="help-title">
             <header>
               <h2 id="help-title">使用帮助</h2>
               <button class="help-close" @click="helpOpen = false" aria-label="关闭" title="关闭">×</button>
@@ -86,26 +86,53 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
+import { storeToRefs } from "pinia";
+import { ask, open } from "@tauri-apps/plugin-dialog";
+import { useModalFocus, deactivateModal } from "../composables/useModalFocus";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useProjectStore } from "../stores/project";
 
 const store = useProjectStore();
 const win = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
 const isMax = ref(false);
-const helpOpen = ref(false);
+const { helpOpen } = storeToRefs(store);
+const { trapFocus } = useModalFocus(() => store.helpOpen);
 const breadcrumbs = computed(() => {
   const raw = store.sourceDir;
   if (!raw) return [];
-  const normalized = raw.replace(/\\/g, "/");
-  const isAbsolute = normalized.startsWith("/");
-  const parts = normalized.split("/").filter(Boolean);
-  let acc = isAbsolute ? "" : "";
-  return parts.map((label, index) => {
-    acc += (index === 0 && isAbsolute ? "/" : index === 0 ? "" : "/") + label;
-    return { label, path: acc, current: index === parts.length - 1 };
-  });
+  if (store.importTempDir === raw) return [{ path: raw, label: "手机导入 · 临时副本", current: true }];
+  // Keep drive letters and UNC shares absolute, including a click on the root.
+  const path = raw.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+  const root = path.match(/^(?:[A-Za-z]:\/|\/\/[^/]+\/[^/]+\/?|\/)/)?.[0] ?? "";
+  const parts = path.slice(root.length).split("/").filter(Boolean);
+  const result = root ? [{ label: root, path: root, current: !parts.length }] : [];
+  let acc = root;
+  for (const [index, label] of parts.entries()) {
+    acc += (acc && !acc.endsWith("/") ? "/" : "") + label;
+    result.push({ label, path: acc, current: index === parts.length - 1 });
+  }
+  return result;
 });
-let unlisten: (() => void) | null = null;
+const listeners: Array<() => void> = [];
+let asking = false;
+async function canDiscard() {
+  if (store.transferring || asking) return false;
+  if (!store.stats.marked && !store.stats.removed && !store.pendingEdits && !store.partialMarks) return true;
+  asking = true;
+  try {
+    return await ask("离开后，当前标记和移除记录将丢失。原文件和已导出的副本不受影响。", {
+      title: "离开当前工作集？", kind: "warning", okLabel: "离开", cancelLabel: "继续整理",
+    });
+  } catch (error) {
+    store.scanError = String(error);
+    return false;
+  } finally {
+    asking = false;
+  }
+}
+async function back() {
+  if (await canDiscard()) store.reset();
+}
 
 async function refreshMax() {
   if (win) isMax.value = await win.isMaximized();
@@ -122,14 +149,24 @@ function closeWin() {
   win?.close();
 }
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape") helpOpen.value = false;
+  if (helpOpen.value && event.key === "Escape") {
+    event.preventDefault();
+    helpOpen.value = false;
+  }
 }
+let picking = false;
 async function navigateTo(path: string) {
-  if (store.isScanning || path === store.sourceDir) return;
+  if (picking || store.isScanning || store.isRefreshing || store.modalOpen || path === store.sourceDir) return;
+  const source = store.sourceDir;
+  picking = true;
   try {
-    await store.openDirectory(path);
+    const selected = await open({ directory: true, defaultPath: path });
+    if (!selected || selected === source || source !== store.sourceDir || store.modalOpen || store.isRefreshing) return;
+    if (await canDiscard()) await store.openDirectory(selected);
   } catch (error) {
-    console.error("打开目录失败", error);
+    store.scanError = String(error);
+  } finally {
+    picking = false;
   }
 }
 async function handleRefresh() {
@@ -147,12 +184,15 @@ async function handleRefresh() {
 onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   if (!win) return;
+  listeners.push(await win.onCloseRequested(async (event) => {
+    if (!await canDiscard() || store.transferring) event.preventDefault();
+  }));
   await refreshMax();
-  unlisten = await win.onResized(refreshMax);
+  listeners.push(await win.onResized(refreshMax));
 });
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
-  unlisten?.();
+  for (const dispose of listeners) dispose();
 });
 </script>
 
@@ -233,7 +273,7 @@ onUnmounted(() => {
 .crumb + .crumb::before { content: "/"; color: #444; margin-right: 8px; }
 .crumb:hover { color: var(--text-primary); }
 .crumb:disabled { color: var(--text-primary); cursor: default; }
-.tb-count { flex-shrink: 0; color: #666; font-size: 10px; white-space: nowrap; }
+.tb-count { flex-shrink: 0; color: var(--text-secondary); font-size: 10px; white-space: nowrap; }
 .tb-refresh {
   display: inline-flex;
   align-items: center;
@@ -294,6 +334,8 @@ onUnmounted(() => {
 }
 .help-panel {
   width: 390px;
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
   max-width: calc(100vw - 40px);
   border: 1px solid var(--border);
   border-radius: 8px;

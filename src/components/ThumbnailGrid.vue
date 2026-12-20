@@ -23,21 +23,20 @@
       <p>{{ emptyCopy }}</p>
       <div class="empty-actions">
         <button v-if="store.viewFilter !== 'all'" class="empty-btn secondary" @click="store.setFilter('all')">查看全部</button>
-        <button class="empty-btn" @click="store.refreshDirectory()">刷新目录</button>
+        <button v-else-if="store.stats.removed" class="empty-btn secondary" @click="store.setFilter('removed')">查看已移除</button>
+        <button class="empty-btn" :disabled="store.isScanning" @click="refresh">刷新目录</button>
       </div>
     </div>
     <VList v-else ref="listRef" :data="rows" style="height: 100%">
-      <template #default="{ item: row, index: rowIndex }">
+      <template #default="{ index: rowIndex }">
         <div class="grid-row" :style="rowStyle">
           <ThumbnailCard
-            v-for="(file, col) in row"
-            :key="file ? file.id : `empty-${rowIndex}-${col}`"
-            v-bind="file ? {
-              file,
-              focused: store.focusedIndex === rowIndex * cols + col,
-            } : { file: null as any, focused: false }"
-            @focus="file && store.setFocus(rowIndex * cols + col)"
-            @preview="file && $emit('preview', rowIndex * cols + col)"
+            v-for="(file, col) in rowAt(rowIndex)"
+            :key="file.id"
+            :file="file"
+            :focused="store.focusedIndex === rowIndex * cols + col"
+            @focus="store.setFocus(rowIndex * cols + col)"
+            @preview="$emit('preview', rowIndex * cols + col)"
           />
         </div>
       </template>
@@ -56,7 +55,6 @@ import { VList } from "virtua/vue";
 import { useElementSize, useLocalStorage } from "@vueuse/core";
 import { useProjectStore } from "../stores/project";
 import ThumbnailCard from "./ThumbnailCard.vue";
-import type { ProjectFile } from "../stores/project";
 
 defineEmits<{ preview: [index: number] }>();
 
@@ -64,6 +62,11 @@ const store = useProjectStore();
 const containerRef = ref<HTMLElement | null>(null);
 const listRef = ref<InstanceType<typeof VList> | null>(null);
 const { width } = useElementSize(containerRef);
+
+async function refresh() {
+  try { await store.refreshDirectory(); }
+  catch { /* The workspace displays store.scanError and preserves the previous list. */ }
+}
 
 const GAP = 4;
 const MIN_THUMB = 96;
@@ -74,39 +77,36 @@ const thumbSize = useLocalStorage("mtidy.thumbSize", 160);
 thumbSize.value = clamp(thumbSize.value);
 
 function clamp(v: number) {
-  return Math.min(MAX_THUMB, Math.max(MIN_THUMB, Math.round(v)));
+  return Math.min(MAX_THUMB, Math.max(MIN_THUMB, Math.round(Number.isFinite(v) ? v : 160)));
 }
 
 const cols = computed(() =>
-  Math.max(2, Math.floor((width.value + GAP) / (thumbSize.value + GAP)))
+  Math.max(1, Math.floor((width.value - GAP - 6) / (thumbSize.value + GAP)))
 );
 
-// 按列数分组为行（虚拟滚动以行为单位）
-const rows = computed<(ProjectFile | null)[][]>(() => {
-  const result: (ProjectFile | null)[][] = [];
-  const all = store.visibleFiles;
-  const c = cols.value;
-  for (let i = 0; i < all.length; i += c) {
-    const row: (ProjectFile | null)[] = all.slice(i, i + c);
-    while (row.length < c) row.push(null);
-    result.push(row);
-  }
-  return result;
-});
+// VList needs the row count. Slice the visible rows only, even for a six-figure library.
+const rowCount = computed(() => Math.ceil(store.visibleFiles.length / cols.value));
+const rows = computed(() => Array.from({ length: rowCount.value }, (_, i) => i));
+
+function rowAt(index: number) {
+  return store.visibleFiles.slice(index * cols.value, (index + 1) * cols.value);
+}
 
 const emptyTitle = computed(() => {
   if (store.viewFilter === "marked") return "还没有标记的媒体";
   if (store.viewFilter === "removed") return "没有已移除的媒体";
+  if (store.stats.removed) return "已从工程移除全部媒体";
   return "该目录暂无媒体文件";
 });
 const emptyCopy = computed(() =>
-  store.viewFilter === "all" ? "选择其他目录，或刷新后重新扫描当前目录" : "切换筛选范围，继续整理你的媒体"
+  store.viewFilter !== "all" ? "切换筛选范围，继续整理你的媒体" :
+    store.stats.removed ? "原文件仍在原目录，可在已移除列表中恢复" : "选择其他目录，或刷新后重新扫描当前目录"
 );
 
 // 固定 px 单元格 + 居中：缩放时单元格连续放大/缩小，不再整体跳档
 const rowStyle = computed(() => ({
   display: "grid",
-  gridTemplateColumns: `repeat(${cols.value}, ${thumbSize.value}px)`,
+  gridTemplateColumns: `repeat(${cols.value}, minmax(0, ${thumbSize.value}px))`,
   justifyContent: "center",
   gap: `${GAP}px`,
   padding: `0 ${GAP}px`,
@@ -118,7 +118,7 @@ function scrollFocusedIntoView() {
   listRef.value?.scrollToIndex?.(rowIdx, { align: "nearest" });
 }
 
-watch(() => store.focusedIndex, scrollFocusedIntoView);
+watch([() => store.focusedIndex, () => store.viewFilter, cols, thumbSize], scrollFocusedIntoView, { flush: "post" });
 
 // —— Ctrl/⌘ + 滚轮 连续缩放（同时支持触控板捏合） ——
 let pendingDelta = 0;
@@ -132,7 +132,6 @@ function applyZoom() {
   // deltaY 向上为负 → 放大
   thumbSize.value = clamp(thumbSize.value - pendingDelta * 0.2);
   pendingDelta = 0;
-  scrollFocusedIntoView();
   showPill.value = true;
   if (pillTimer) clearTimeout(pillTimer);
   pillTimer = setTimeout(() => (showPill.value = false), 900);
@@ -150,7 +149,10 @@ onUnmounted(() => {
   if (pillTimer) clearTimeout(pillTimer);
 });
 
-defineExpose({ getCols: () => cols.value });
+defineExpose({
+  getCols: () => cols.value,
+  focusGrid: () => containerRef.value?.focus({ preventScroll: true }),
+});
 </script>
 
 <style scoped>

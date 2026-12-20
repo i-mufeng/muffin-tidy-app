@@ -13,6 +13,19 @@ function harness(concurrency = 2, maxPending = 4) {
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe("bounded media request queue", () => {
+  test("replaced files at the same path do not reuse an older in-flight thumbnail", async () => {
+    let count = 0;
+    const q = createMediaQueue(async (path) => path + ++count);
+    expect(await Promise.all([q("a", undefined, "v1"), q("a", undefined, "v2")]))
+      .toEqual(["a1", "a2"]);
+  });
+
+  test("rejects invalid limits and preserves even untyped failures", async () => {
+    expect(() => createMediaQueue(async () => "", 0)).toThrow();
+    const q = createMediaQueue(async () => Promise.reject(undefined));
+    expect(await q("a").then(() => "success", () => "failed")).toBe("failed");
+  });
+
   test("limits active decodes and drains waiting requests", async () => {
     const { queue, started, tasks } = harness();
     const a = queue("a"), b = queue("b"), c = queue("c");

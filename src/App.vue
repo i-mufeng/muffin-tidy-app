@@ -1,5 +1,5 @@
 <template>
-  <div class="app-shell" :inert="store.importOpen">
+  <div class="app-shell" :inert="store.modalOpen">
     <TitleBar />
     <div class="view-host">
       <WorkspaceView v-if="store.phase === 'ready'" />
@@ -11,6 +11,7 @@
 </template>
 
 <script setup lang="ts">
+import { useEventListener } from "@vueuse/core";
 import { useProjectStore } from "./stores/project";
 import DeviceImportView from "./components/DeviceImportView.vue";
 import TitleBar from "./components/TitleBar.vue";
@@ -19,6 +20,18 @@ import PreloadView from "./views/PreloadView.vue";
 import WorkspaceView from "./views/WorkspaceView.vue";
 
 const store = useProjectStore();
+
+// Guard native button activation too. Ignoring repeated shortcuts alone still lets
+// the browser click a focused "Remove" button once for every repeated Enter.
+useEventListener(window, "keydown", (event) => {
+  if (event.repeat && event.key === "Enter" && event.target instanceof HTMLButtonElement) {
+    event.preventDefault();
+  }
+  if (store.phase === "idle" && !store.importOpen && !store.transferring) return;
+  if (event.key === "F5" || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "r")) {
+    event.preventDefault();
+  }
+}, { capture: true });
 </script>
 
 <style scoped>

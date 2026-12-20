@@ -1,21 +1,22 @@
 <template>
   <Teleport to="body">
-    <Transition name="viewer">
-      <div v-if="store.viewerOpen && file" class="viewer">
+    <Transition name="viewer" @before-leave="deactivateModal">
+      <div v-if="store.viewerOpen && file" ref="panel" class="viewer" role="dialog" aria-modal="true" aria-label="大图预览" tabindex="-1" @keydown="trapFocus" @click="onViewerClick">
         <!-- 顶部条 -->
         <div class="v-top">
           <span class="counter">{{ store.focusedIndex + 1 }} / {{ len }}</span>
           <div class="top-actions">
-            <button v-if="file.liveType || file.mediaType === 'vdo'" class="tbtn" @click="showVideo = !showVideo">
+            <button v-if="file.liveType || file.mediaType === 'vdo'" class="tbtn" @click="videoFailed = false; showVideo = !showVideo">
               {{ showVideo ? '🖼 静图' : '▶ 动态' }}
             </button>
-            <button
+            <button v-if="file.status === 'removed'" class="tbtn" @click="toggleMark">恢复到工程</button>
+            <button v-else
               class="tbtn"
               :class="{ active: file.status === 'marked' }"
               @click="toggleMark"
-              title="标记 (Space)"
+              :aria-pressed="file.status === 'marked'" aria-label="标记" title="标记 (Space)"
             >★</button>
-            <button class="tbtn" @click="close" title="关闭 (Esc)">✕</button>
+            <button class="tbtn" aria-label="关闭大图" @click="close" title="关闭 (Esc)">✕</button>
           </div>
         </div>
 
@@ -23,7 +24,7 @@
         <div class="stage">
           <div class="stage-inner" @click="onStageClick">
             <Transition :name="dir >= 0 ? 'frame-next' : 'frame-prev'">
-              <div class="frame" :key="store.focusedIndex">
+              <div class="frame" :key="file.sourcePath">
                 <!-- 缩略图垫底：瞬时可见，切换无空帧 -->
                 <img
                   v-if="thumbAt(store.focusedIndex)"
@@ -36,6 +37,8 @@
                   v-if="(file.liveType || file.mediaType === 'vdo') && showVideo && file.videoUrl"
                   class="layer full ready"
                   :src="file.videoUrl"
+                  @click.stop
+                  @error="onVideoError"
                   autoplay
                   loop
                   muted
@@ -49,9 +52,16 @@
                   :src="fullAt(store.focusedIndex)"
                   draggable="false"
                   @load="markReady"
+                  @error="onPreviewError"
                 />
               </div>
             </Transition>
+
+            <span v-if="videoFailed" role="alert" class="video-error">无法播放此视频</span>
+
+            <span v-else-if="previewError && !showVideo" role="status" class="video-error preview-error" :title="previewError">
+              {{ thumbAt(store.focusedIndex) ? '仅显示缩略图' : '预览不可用，请刷新重试' }}
+            </span>
 
             <!-- 常驻标记角标 -->
             <Transition name="flag">
@@ -76,6 +86,7 @@
               v-for="i in windowIndices"
               :key="visible[i].id"
               class="tile"
+              :aria-label="`第 ${i + 1} 项`"
               :class="{ active: i === store.focusedIndex, marked: visible[i].status === 'marked' }"
               @click="goto(i)"
             >
@@ -92,9 +103,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, reactive, watch } from "vue";
+import { ref, computed, reactive, watch, onUnmounted } from "vue";
 import { useElementSize, useEventListener } from "@vueuse/core";
 import { useProjectStore } from "../stores/project";
+import { ignoreShortcut } from "../composables/useKeyboard";
+import { useModalFocus, deactivateModal } from "../composables/useModalFocus";
 import { queueThumb, queuePreview } from "../composables/useThumbQueue";
 
 const store = useProjectStore();
@@ -104,6 +117,24 @@ const file = computed(() => visible.value[store.focusedIndex] ?? null);
 const filename = computed(() => file.value?.sourcePath.split(/[\\/]/).pop() ?? "");
 
 const showVideo = ref(false);
+const videoFailed = ref(false);
+const previewError = ref("");
+function onVideoError(event: Event) {
+  if ((event.target as HTMLVideoElement).getAttribute("src") !== file.value?.videoUrl) return;
+  videoFailed.value = true;
+  showVideo.value = false;
+}
+function onPreviewError(event: Event) {
+  if ((event.target as HTMLImageElement).getAttribute("src") !== fullAt(store.focusedIndex)) return;
+  previewError.value = "无法加载预览";
+  if (file.value) delete fullByPath[file.value.sourcePath];
+}
+const { panel, trapFocus } = useModalFocus(() => store.viewerOpen);
+function onViewerClick(event: MouseEvent) {
+  if (store.viewerOpen && event.detail && event.target instanceof Element && event.target.closest("button")) {
+    panel.value?.focus({ preventScroll: true });
+  }
+}
 const dir = ref(1);
 
 // 资源缓存按路径键入，移除/重排后仍正确
@@ -126,7 +157,7 @@ async function ensureThumb(i: number, signal: AbortSignal) {
   const p = pathAt(i);
   if (!p || thumbByPath[p]) return;
   try {
-    const src = await queueThumb(p, signal);
+    const src = await queueThumb(p, signal, visible.value[i]?.revision);
     if (!signal.aborted) thumbByPath[p] = src;
   } catch { /* Keep the placeholder. */ }
 }
@@ -134,9 +165,14 @@ async function ensureFull(i: number, signal: AbortSignal) {
   const p = pathAt(i);
   if (!p || fullByPath[p]) return;
   try {
-    const src = await queuePreview(p, signal);
-    if (!signal.aborted) fullByPath[p] = src;
-  } catch { /* Retain the thumbnail. */ }
+    const src = await queuePreview(p, signal, visible.value[i]?.revision);
+    if (!signal.aborted) {
+      fullByPath[p] = src;
+      previewError.value = "";
+    }
+  } catch (error) {
+    if (!signal.aborted) previewError.value = String(error || "无法加载预览");
+  }
 }
 
 // 胶片条窗口：当前 ±6（多缓冲以保证滑动连续），可视区域约 ±3
@@ -196,27 +232,42 @@ let burstKey = 0;
 let burstTimer: ReturnType<typeof setTimeout> | null = null;
 const burst = ref<{ key: number; on: boolean } | null>(null);
 function toggleMark() {
+  const current = file.value;
+  if (!current) return;
+  if (current.status === "removed") {
+    store.restoreFile(store.focusedIndex);
+    return;
+  }
   store.toggleMark(store.focusedIndex);
+  if (current !== file.value) return;
   burst.value = { key: ++burstKey, on: file.value?.status === "marked" };
   if (burstTimer) clearTimeout(burstTimer);
   burstTimer = setTimeout(() => (burst.value = null), 600);
 }
 
-// 切换图片复位为静图
-watch(() => store.focusedIndex, () => {
+function resetPlayback() {
+  if (burstTimer) clearTimeout(burstTimer);
+  burst.value = null;
   showVideo.value = false;
-});
+  videoFailed.value = false;
+  previewError.value = "";
+}
+watch([file, () => store.viewerOpen], resetPlayback);
+onUnmounted(resetPlayback);
 
 // Keep only the visible filmstrip and nearby previews, including after closing.
 watch(
-  () => [store.viewerOpen, file.value?.sourcePath, ...windowIndices.value.map(pathAt)] as const,
-  ([open], _previous, onCleanup) => {
+  () => [store.viewerOpen, store.files, file.value?.sourcePath, ...windowIndices.value.map(pathAt)] as const,
+  ([open, files], previous, onCleanup) => {
+    if (previous?.[1] !== files) {
+      for (const path of Object.keys(thumbByPath)) delete thumbByPath[path];
+      for (const path of Object.keys(fullByPath)) delete fullByPath[path];
+    }
     const controller = new AbortController();
     const keepThumbs = new Set(open ? windowIndices.value.map(pathAt) : []);
     const keepFull = new Set(open ? [-1, 0, 1].map((offset) => pathAt(store.focusedIndex + offset)) : []);
     for (const path of Object.keys(thumbByPath)) if (!keepThumbs.has(path)) delete thumbByPath[path];
     for (const path of Object.keys(fullByPath)) if (!keepFull.has(path)) delete fullByPath[path];
-    showVideo.value = false;
     if (!open) return;
     // The focused thumbnail precedes neighboring tiles in the work queue.
     void ensureThumb(store.focusedIndex, controller.signal);
@@ -230,7 +281,8 @@ watch(
 );
 
 useEventListener(window, "keydown", (e: KeyboardEvent) => {
-  if (!store.viewerOpen) return;
+  if (!store.viewerOpen || ignoreShortcut(e)) return;
+  if (e.key.startsWith("Arrow")) panel.value?.focus({ preventScroll: true });
   switch (e.key) {
     case "ArrowRight":
     case "ArrowDown": e.preventDefault(); go(1); break;
@@ -259,6 +311,7 @@ useEventListener(window, "keydown", (e: KeyboardEvent) => {
 }
 
 /* 顶部条 */
+.video-error { position: absolute; bottom: 12px; left: 12px; z-index: 5; background: #181818; color: var(--accent); padding: 6px 10px; border-radius: 5px; }
 .v-top {
   display: flex;
   align-items: center;

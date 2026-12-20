@@ -2,6 +2,7 @@
   <div
     v-if="file"
     class="thumb-card"
+    :title="thumbError ? file.sourcePath + '\n' + thumbError : file.sourcePath"
     :class="{
       'is-focused': focused,
       'is-marked': file.status === 'marked',
@@ -16,6 +17,7 @@
     <video
       v-if="(file.liveType || file.mediaType === 'vdo') && hovering && file.videoUrl"
       :src="file.videoUrl"
+      @error="onMouseLeave"
       class="thumb-media"
       autoplay
       loop
@@ -26,13 +28,17 @@
     <img
       v-else-if="thumbSrc"
       :src="thumbSrc"
+      @error="thumbError = '无法加载缩略图'; thumbSrc = null"
       class="thumb-media"
       draggable="false"
     />
-    <div v-else class="thumb-placeholder" />
+    <div v-else class="thumb-placeholder">
+      <span v-if="thumbError" class="thumb-error">缩略图不可用</span>
+    </div>
 
     <!-- 状态角标 -->
     <div v-if="file.status === 'marked'" class="badge badge-mark">★</div>
+    <div v-else-if="file.partiallyMarked" class="badge badge-mark" title="仅部分成员已标记，请核对后标记整组">☆</div>
     <div v-if="file.status === 'removed'" class="badge badge-remove">✕</div>
 
     <!-- Live/Motion 类型徽章 -->
@@ -68,17 +74,22 @@ defineEmits<{
 
 const hovering = ref(false);
 const thumbSrc = ref<string | null>(null);
+const thumbError = ref("");
 let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 
-watch(() => props.file?.sourcePath, (path, _previous, onCleanup) => {
+watch(() => props.file, (item, _previous, onCleanup) => {
+  const path = item?.sourcePath;
   onMouseLeave();
   thumbSrc.value = null;
+  thumbError.value = "";
   if (!path) return;
   const controller = new AbortController();
   onCleanup(() => controller.abort());
-  queueThumb(path, controller.signal).then((src) => {
+  queueThumb(path, controller.signal, item.revision).then((src) => {
     if (!controller.signal.aborted) thumbSrc.value = src;
-  }).catch(() => { /* Keep the placeholder on cancellation or decode failure. */ });
+  }).catch((error) => {
+    if (!controller.signal.aborted) thumbError.value = String(error || "无法加载缩略图");
+  });
 }, { immediate: true });
 onUnmounted(onMouseLeave);
 
@@ -125,7 +136,10 @@ function onMouseLeave() {
   display: block;
 }
 
+.thumb-error { font-size: 12px; color: var(--text-secondary); }
 .thumb-placeholder {
+  display: grid;
+  place-items: center;
   width: 100%;
   height: 100%;
   background: repeating-linear-gradient(

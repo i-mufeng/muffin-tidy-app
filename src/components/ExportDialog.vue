@@ -1,12 +1,12 @@
 <template>
   <Teleport to="body">
-    <Transition name="dlg">
+    <Transition name="dlg" @before-leave="deactivateModal">
       <div v-if="store.exportOpen" class="overlay" @click.self="tryClose">
-        <div class="panel">
+        <div ref="panel" class="panel" role="dialog" aria-modal="true" aria-labelledby="export-title" tabindex="-1" @keydown="trapFocus">
           <!-- 头部 -->
           <div class="dlg-head">
-            <span class="dlg-title">导出整理结果</span>
-            <button class="x" :disabled="view === 'running'" @click="tryClose" title="关闭 (Esc)">✕</button>
+            <span class="dlg-title" id="export-title">导出整理结果</span>
+            <button aria-label="关闭导出" class="x" :disabled="view === 'running'" @click="tryClose" title="关闭 (Esc)">✕</button>
           </div>
 
           <!-- ① 配置 -->
@@ -18,7 +18,7 @@
                 <div class="target-box" :class="{ placeholder: !targetDir }" :title="targetDir ?? ''">
                   {{ targetDir ?? '尚未选择…' }}
                 </div>
-                <button class="btn" @click="pickTarget">选择…</button>
+                <button class="btn" @click="pickTarget" :disabled="picking">选择…</button>
               </div>
               <div v-if="targetError" class="warn">⚠ {{ targetError }}</div>
             </div>
@@ -27,13 +27,21 @@
             <div class="field">
               <label class="flabel">导出范围</label>
               <div class="seg">
-                <button class="seg-btn" :class="{ on: scope === 'all' }" @click="scope = 'all'">
+                <button class="seg-btn" :aria-pressed="scope === 'all'" :class="{ on: scope === 'all' }" @click="scope = 'all'">
                   全部保留 <b>{{ store.exportableFiles.length }}</b>
                 </button>
-                <button class="seg-btn" :class="{ on: scope === 'marked' }" @click="scope = 'marked'">
+                <button class="seg-btn" :aria-pressed="scope === 'marked'" :class="{ on: scope === 'marked' }" @click="scope = 'marked'">
                   仅已标记 <b>{{ markedCount }}</b>
                 </button>
               </div>
+            </div>
+
+            <div v-if="store.pendingEdits" class="warn" role="status">
+              {{ store.pendingEdits }} 项暂时无法读取的媒体已排除，原有标记和移除记录待刷新确认。
+            </div>
+
+            <div v-if="store.partialMarks" class="warn" role="status">
+              {{ store.partialMarks }} 组实况照片只有部分成员已标记，未计入“仅已标记”。请核对后重新标记整组。
             </div>
 
             <!-- 选项 -->
@@ -50,7 +58,7 @@
                 <input type="checkbox" v-model="dedup" />
                 <span>
                   <b>智能去重</b>
-                  <i>按内容哈希跳过完全相同的文件（批内重复 + 目标已存在）</i>
+                  <i>按内容跳过批内重复及目标同名、同系列编号的相同文件。实况按整组比较。</i>
                 </span>
               </label>
               <label class="opt">
@@ -64,7 +72,7 @@
 
             <!-- 安全说明 -->
             <div class="safety">
-              🔒 只复制、不移动；绝不修改源文件，完整保留 EXIF 等文件头信息。
+              只复制原件，保留 EXIF。导出日志包含原始路径，分享目标文件夹前请检查。
             </div>
           </div>
 
@@ -72,7 +80,7 @@
           <div v-else-if="view === 'running'" class="dlg-body running">
             <div class="run-logo">{{ dryRun ? '🧮' : '📤' }}</div>
             <div class="run-text">{{ dryRun ? '正在统计…' : '正在导出…' }}</div>
-            <div class="progress-track">
+            <div class="progress-track" role="progressbar" :aria-valuenow="percent" aria-label="导出进度">
               <div class="progress-fill" :style="{ width: percent + '%' }" />
             </div>
             <div class="run-counter">
@@ -83,14 +91,18 @@
 
           <!-- ③ 完成 -->
           <div v-else class="dlg-body">
-            <div class="done-head">
-              <span class="done-logo">{{ summary && summary.skipped_error > 0 ? '⚠️' : '✅' }}</span>
-              <span class="done-title">{{ dryRunDone ? '预演完成' : '导出完成' }}</span>
+            <div class="done-head" role="status">
+              <span class="done-logo">{{ hasIssues ? '⚠️' : '✅' }}</span>
+              <span class="done-title">{{ resultTitle }}</span>
             </div>
             <div v-if="summary" class="result">
               <div class="rrow rrow-main">
                 <span>{{ dryRunDone ? '计划导出' : '成功导出' }}</span>
-                <b>{{ totalExported }} 项 · {{ summary.copied_files }} 个文件</b>
+                <b>{{ totalExported }} 项</b>
+              </div>
+              <div class="rrow">
+                <span>{{ dryRunDone ? '预计新增文件' : '已写入文件' }}</span>
+                <b>{{ summary.copied_files }} 个</b>
               </div>
               <div class="rsub">
                 <span>🖼 图片 {{ summary.exported_img }}</span>
@@ -103,16 +115,25 @@
               <div class="rrow" :class="{ err: summary.skipped_error > 0 }">
                 <span>✗ 失败</span><b>{{ summary.skipped_error }}</b>
               </div>
-              <details v-if="summary.errors.length" class="errbox">
+              <div v-if="summary.skipped_error && summary.copied_files && !dryRunDone && hasPairs" class="warn">
+                已写入的文件可能包含未完整导出的实况照片，请检查错误详情并保留原件。
+              </div>
+              <details v-if="summary.errors.length" open class="errbox">
                 <summary>错误详情（{{ summary.errors.length }}）</summary>
                 <div v-for="(e, i) in summary.errors" :key="i" class="erritem">{{ e }}</div>
               </details>
 
+              <details v-if="summary.warnings?.length" class="errbox">
+                <summary>注意事项（{{ summary.warnings.length }}）</summary>
+                <div v-for="(w, i) in summary.warnings" :key="i" class="erritem">{{ w }}</div>
+              </details>
               <button v-if="summary.log_path" class="logrow" @click="openLog" :title="summary.log_path">
                 📄 已保存导出日志，点击查看
               </button>
             </div>
           </div>
+
+          <div v-if="error" role="alert" class="warn action-error">{{ error }}</div>
 
           <!-- 底部操作 -->
           <div class="dlg-foot">
@@ -127,7 +148,7 @@
             </template>
             <template v-else>
               <button v-if="!dryRunDone && targetDir" class="btn ghost" @click="reveal">打开目标目录</button>
-              <button v-if="dryRunDone" class="btn ghost" @click="backToConfig">返回设置</button>
+              <button v-if="dryRunDone || hasIssues" class="btn ghost" @click="backToConfig">返回设置</button>
               <button class="btn primary" @click="store.closeExport()">完成</button>
             </template>
           </div>
@@ -138,10 +159,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from "vue";
+import { ref, computed, watch, nextTick } from "vue";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEventListener } from "@vueuse/core";
+import { useModalFocus, deactivateModal } from "../composables/useModalFocus";
 import { useProjectStore } from "../stores/project";
 
 interface ExportProgress {
@@ -159,10 +181,15 @@ interface ExportSummary {
   skipped_conflict: number;
   skipped_error: number;
   errors: string[];
+  warnings?: string[];
   log_path: string | null;
 }
 
 const store = useProjectStore();
+const { panel, trapFocus } = useModalFocus(() => store.exportOpen);
+const error = ref("");
+const picking = ref(false);
+let requestId = 0;
 
 const view = ref<"config" | "running" | "done">("config");
 const targetDir = ref<string | null>(null);
@@ -175,11 +202,30 @@ const progress = ref<ExportProgress>({ done: 0, total: 0, current: "" });
 const summary = ref<ExportSummary | null>(null);
 const dryRunDone = ref(false);
 
+const hasIssues = computed(() => !!summary.value && (
+  summary.value.skipped_error > 0 || summary.value.errors.length > 0 || !!summary.value.warnings?.length
+));
+const resultTitle = computed(() => {
+  const label = dryRunDone.value ? "预演" : "导出";
+  if (summary.value?.skipped_error) return label + "有失败项";
+  return label + (hasIssues.value ? "完成，有提示" : "完成");
+});
+
+watch(view, async () => {
+  await nextTick();
+  if (store.exportOpen) panel.value?.focus();
+});
+
 // 每次打开对话框复位到配置态
 watch(
   () => store.exportOpen,
   (openNow) => {
+    requestId++;
+    picking.value = false;
+    error.value = "";
     if (openNow) {
+      scope.value = store.viewFilter === "marked" ? "marked" : "all";
+      dryRun.value = false;
       view.value = "config";
       summary.value = null;
       progress.value = { done: 0, total: 0, current: "" };
@@ -187,15 +233,11 @@ watch(
   }
 );
 
-const markedCount = computed(
-  () => store.files.filter((f) => f.status === "marked").length
-);
+const markedCount = computed(() => store.stats.marked);
+const items = computed(() => scope.value === "marked" ? store.markedFiles : store.exportableFiles);
 
-const items = computed(() =>
-  scope.value === "marked"
-    ? store.files.filter((f) => f.status === "marked")
-    : store.exportableFiles
-);
+const hasPairs = computed(() => items.value.some((file) =>
+  file.videoPath && file.videoPath !== file.sourcePath));
 
 const percent = computed(() => {
   const { done, total } = progress.value;
@@ -210,7 +252,8 @@ const totalExported = computed(() =>
 
 // 前端预校验目标路径（后端为权威，这里仅即时提示）
 function normPath(p: string): string {
-  return p.replace(/[\\/]+/g, "/").replace(/\/+$/, "").toLowerCase();
+  const dir = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^(?:[A-Za-z]:|\/\/)/.test(dir) ? dir.toLowerCase() : dir;
 }
 const targetError = computed(() => {
   if (!targetDir.value || !store.sourceDir) return null;
@@ -223,27 +266,41 @@ const targetError = computed(() => {
 });
 
 const canStart = computed(
-  () => !!targetDir.value && !targetError.value && items.value.length > 0
+  () => store.exportOpen && store.canExport && !store.transferring && view.value === "config" && !picking.value && !!targetDir.value && !targetError.value && items.value.length > 0
 );
 
 async function pickTarget() {
-  const picked = await open({ directory: true, multiple: false });
-  if (typeof picked === "string") targetDir.value = picked;
+  if (!store.exportOpen || view.value !== "config" || picking.value) return;
+  const request = ++requestId;
+  picking.value = true;
+  error.value = "";
+  try {
+    const picked = await open({ directory: true, multiple: false });
+    if (request === requestId && typeof picked === "string") targetDir.value = picked;
+  } catch (e) {
+    if (request === requestId) error.value = "选择目录失败：" + String(e);
+  } finally {
+    if (request === requestId) picking.value = false;
+  }
 }
 
 async function start() {
-  if (!canStart.value || !targetDir.value || !store.sourceDir) return;
+  if (!store.exportOpen || !canStart.value || !targetDir.value || !store.sourceDir) return;
+  const request = ++requestId;
+  store.transferring = true;
+  error.value = "";
   view.value = "running";
   dryRunDone.value = dryRun.value;
   progress.value = { done: 0, total: items.value.length, current: "" };
 
   const channel = new Channel<ExportProgress>();
   channel.onmessage = (m) => {
-    progress.value = m;
+    if (request === requestId && view.value === "running") progress.value = m;
   };
 
   const payload = items.value.map((f) => ({
     sourcePath: f.sourcePath,
+    revision: f.revision,
     mediaType: f.mediaType,
     captureTime: f.captureTime,
     videoPath: f.videoPath,
@@ -265,33 +322,36 @@ async function start() {
   } catch (e) {
     // 后端安全校验失败等：退回配置态并提示
     view.value = "config";
-    alert(`导出失败：${e}`);
+    error.value = "导出失败：" + String(e);
+  } finally {
+    store.transferring = false;
   }
 }
 
 function backToConfig() {
+  error.value = "";
   view.value = "config";
   summary.value = null;
 }
 
 async function reveal() {
-  if (targetDir.value) {
+  if (store.exportOpen && targetDir.value) {
     try {
       // 走 Rust 端 explorer：opener 的 path 作用域为空集，前端 openPath 会被 ForbiddenPath 拒绝
       await invoke("reveal_path", { path: targetDir.value });
-    } catch {
-      /* 打开失败忽略 */
+    } catch (e) {
+      error.value = "打开目录失败：" + String(e);
     }
   }
 }
 
 async function openLog() {
-  if (!summary.value?.log_path) return;
+  if (!store.exportOpen || !summary.value?.log_path) return;
   try {
     // 走 Rust 端默认程序打开：opener 的 path 作用域为空集，前端 openPath 会被 ForbiddenPath 拒绝
     await invoke("open_path_default", { path: summary.value.log_path });
   } catch (e) {
-    alert(`打开日志失败：${e}`);
+    error.value = "打开日志失败：" + String(e);
   }
 }
 
@@ -301,7 +361,7 @@ function tryClose() {
 }
 
 useEventListener(window, "keydown", (e: KeyboardEvent) => {
-  if (!store.exportOpen) return;
+  if (!store.exportOpen || e.defaultPrevented) return;
   if (e.key === "Escape") {
     e.preventDefault();
     tryClose();
@@ -389,6 +449,7 @@ useEventListener(window, "keydown", (e: KeyboardEvent) => {
 
 .warn { font-size: 12px; color: #f59e0b; }
 
+.action-error { padding: 0 16px 12px; overflow-wrap: anywhere; max-height: 120px; overflow-y: auto; }
 .seg { display: flex; gap: 8px; }
 .seg-btn {
   flex: 1;
@@ -517,6 +578,7 @@ useEventListener(window, "keydown", (e: KeyboardEvent) => {
 .dlg-foot {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 12px 16px;

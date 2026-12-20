@@ -1,7 +1,15 @@
 <template>
-  <div class="workspace">
+  <div class="workspace" @click="focusAfterPointerAction">
     <ScanProgress v-if="store.isRefreshing" :progress="store.scanProgress" compact />
     <div v-if="store.scanError" class="scan-error" role="alert">刷新失败：{{ store.scanError }}</div>
+    <details v-if="store.scanWarnings.length" class="scan-error">
+      <summary>扫描有 {{ store.scanWarnings.length }} 项提示<span v-if="store.pendingEdits">，{{ store.pendingEdits }} 项整理记录等待重新读取</span></summary>
+      <div v-if="store.pendingEdits">暂时无法读取的媒体不会导出。请恢复访问后刷新目录，确认文件未变化后可恢复原有标记和移除记录。</div>
+      <div v-for="(warning, i) in store.scanWarnings" :key="i">{{ warning }}</div>
+    </details>
+    <div v-if="store.partialMarks" class="scan-error" role="status">
+      {{ store.partialMarks }} 组实况照片只有部分成员已标记，未计入“仅已标记”。请核对后重新标记整组。
+    </div>
     <!-- 主区域 -->
     <div ref="mainRef" class="main-area" :class="{ dragging }">
       <ThumbnailGrid
@@ -54,7 +62,17 @@ import ExportDialog from "../components/ExportDialog.vue";
 const store = useProjectStore();
 const gridRef = ref<InstanceType<typeof ThumbnailGrid> | null>(null);
 
-useKeyboard(() => gridRef.value?.getCols() ?? 5);
+function focusGrid() {
+  gridRef.value?.focusGrid();
+}
+
+function focusAfterPointerAction(event: MouseEvent) {
+  // Tab retains button focus. After a pointer action, Space belongs to the next photo.
+  if (event.detail && !store.modalOpen && event.target instanceof Element &&
+    event.target.closest(".actions button, .filter-tab, .empty-btn")) focusGrid();
+}
+
+useKeyboard(() => gridRef.value?.getCols() ?? 5, focusGrid);
 
 // —— 右侧预览框可拖拽调宽 ——
 const DEFAULT_W = 240;
@@ -68,7 +86,7 @@ function maxW() {
   return Math.max(MIN_W, Math.min(600, (mainW.value || 1280) - 320));
 }
 function clampW(v: number) {
-  return Math.min(maxW(), Math.max(MIN_W, Math.round(v)));
+  return Math.min(maxW(), Math.max(MIN_W, Math.round(Number.isFinite(v) ? v : DEFAULT_W)));
 }
 previewWidth.value = clampW(previewWidth.value);
 
@@ -104,8 +122,9 @@ watch(mainW, () => {
 </script>
 
 <style scoped>
-.scan-error { padding: 8px 12px; color: var(--text-primary); background: var(--bg-panel); font-size: 12px; }
+.scan-error { max-height: 25%; overflow: auto; overflow-wrap: anywhere; padding: 8px 12px; color: var(--text-primary); background: var(--bg-panel); font-size: 12px; }
 
+.scan-error summary { color: var(--accent); cursor: pointer; }
 .workspace {
   display: flex;
   flex-direction: column;
@@ -155,6 +174,7 @@ watch(mainW, () => {
   flex-shrink: 0;
 }
 
+@media (max-width: 560px) { .preview-area, .splitter { display: none; } }
 .toast {
   position: fixed;
   left: 50%;

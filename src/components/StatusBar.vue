@@ -1,18 +1,18 @@
 <template>
   <div class="status-bar">
-    <span class="item">共 {{ stats.total }} 张</span>
+    <span class="item">共 {{ stats.total }} 项</span>
     <span class="sep">·</span>
     <span class="item marked">★ 已标记 {{ stats.marked }}</span>
     <span class="sep">·</span>
     <span class="item removed">✕ 已移除 {{ stats.removed }}</span>
-    <div class="filters" role="tablist" aria-label="媒体筛选">
-      <button v-for="tab in tabs" :key="tab.key" class="filter-tab" :class="{ active: store.viewFilter === tab.key }" @click="store.setFilter(tab.key)">
+    <div class="filters" role="group" aria-label="媒体筛选">
+      <button v-for="tab in tabs" :key="tab.key" class="filter-tab" :aria-pressed="store.viewFilter === tab.key" :class="{ active: store.viewFilter === tab.key }" @click="store.setFilter(tab.key)">
         {{ tab.label }} <b>{{ tab.count }}</b>
       </button>
     </div>
     <span class="spacer" />
     <span class="hint">Space 标记 · D/Del 移除 · Ctrl+Z 撤销 · E 导出</span>
-    <button class="export-btn" :disabled="store.exportableFiles.length === 0" @click="store.openExport()" title="导出整理结果 (E)">
+    <button class="export-btn" :disabled="!store.canExport" @click="store.openExport()" title="导出整理结果 (E)">
       📤 导出
     </button>
   </div>
@@ -38,7 +38,8 @@ const tabs = computed(() => [
   align-items: center;
   gap: 6px;
   padding: 0 12px;
-  height: 28px;
+  height: 34px;
+  white-space: nowrap;
   background: var(--bg-panel);
   border-top: 1px solid var(--border);
   font-size: 11px;
@@ -47,9 +48,9 @@ const tabs = computed(() => [
 }
 .sep { color: #444; }
 .marked { color: var(--marked); }
-.removed { color: #666; }
+.removed { color: var(--text-secondary); }
 .spacer { flex: 1; }
-.hint { color: #444; font-size: 10px; margin-right: 10px; }
+.hint { color: #999; font-size: 10px; margin-right: 10px; }
 
 .filters { display: flex; align-items: center; gap: 2px; margin-left: 10px; }
 .filter-tab {
@@ -70,7 +71,7 @@ const tabs = computed(() => [
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 20px;
+  height: 24px;
   padding: 0 10px;
   background: var(--accent);
   color: #000;
@@ -83,4 +84,9 @@ const tabs = computed(() => [
 }
 .export-btn:hover { filter: brightness(1.1); }
 .export-btn:disabled { opacity: 0.35; cursor: not-allowed; filter: none; }
+@media (max-width: 1040px) { .hint { display: none; } }
+@media (max-width: 700px) {
+  .item, .sep { display: none; }
+  .filters { margin-left: 0; }
+}
 </style>

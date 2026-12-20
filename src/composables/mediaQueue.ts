@@ -6,12 +6,16 @@ interface Subscriber {
 }
 interface Job {
   key: string;
+  path: string;
   started: boolean;
   subscribers: Set<Subscriber>;
 }
 
 /** A bounded queue with shared in-flight work and independent caller cancellation. */
 export function createMediaQueue(run: (key: string) => Promise<string>, concurrency = 4, maxPending = 256) {
+  if (!Number.isInteger(concurrency) || concurrency < 1 || !Number.isInteger(maxPending) || maxPending < 1) {
+    throw new RangeError("Media queue bounds must be positive integers");
+  }
   const jobs = new Map<string, Job>();
   const pending: Job[] = [];
   let running = 0;
@@ -21,8 +25,8 @@ export function createMediaQueue(run: (key: string) => Promise<string>, concurre
     jobs.delete(job.key);
     for (const subscriber of job.subscribers) {
       subscriber.signal?.removeEventListener("abort", subscriber.abort);
-      if (error !== undefined) subscriber.reject(error);
-      else subscriber.resolve(value!);
+      if (value === undefined) subscriber.reject(error);
+      else subscriber.resolve(value);
     }
     job.subscribers.clear();
   }
@@ -33,20 +37,21 @@ export function createMediaQueue(run: (key: string) => Promise<string>, concurre
       job.started = true;
       running++;
       void (async () => {
-        try { settle(job, await run(job.key)); }
+        try { settle(job, await run(job.path)); }
         catch (error) { settle(job, undefined, error); }
         finally { running--; drain(); }
       })();
     }
   }
 
-  return (key: string, signal?: AbortSignal): Promise<string> => {
+  return (path: string, signal?: AbortSignal, revision?: string): Promise<string> => {
+    const key = revision ? JSON.stringify([path, revision]) : path;
     if (signal?.aborted) return Promise.reject(cancelled());
     let job = jobs.get(key);
     if (!job) {
       // Prioritize newly visible media when a caller does not cancel stale work.
       if (pending.length >= maxPending) settle(pending.shift()!, undefined, cancelled());
-      job = { key, started: false, subscribers: new Set() };
+      job = { key, path, started: false, subscribers: new Set() };
       jobs.set(key, job);
       pending.push(job);
     }

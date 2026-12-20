@@ -7,7 +7,7 @@
   --bg-card-hover: #2a2a2a;
   --border: #333333;
   --text-primary: #e8e8e8;
-  --text-secondary: #888888;
+  --text-secondary: #ababab;
   --accent: #f59e0b;
   --accent-dim: rgba(245, 158, 11, 0.15);
   --marked: #3b82f6;
@@ -36,6 +36,9 @@ body {
   overflow: hidden;
   user-select: none;
 }
+
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+[role="dialog"]:focus { outline: none; }
 
 ::-webkit-scrollbar { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }

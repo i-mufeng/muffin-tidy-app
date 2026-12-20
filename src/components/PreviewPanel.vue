@@ -7,6 +7,7 @@
         <video
           v-if="(file.liveType || file.mediaType === 'vdo') && showVideo && file.videoUrl"
           :src="file.videoUrl"
+          @error="videoFailed = true; showVideo = false"
           class="preview-media"
           autoplay
           loop
@@ -16,17 +17,22 @@
         />
         <!-- 图片 -->
         <img
-          v-else
+          v-else-if="previewSrc"
           :src="previewSrc"
+          @error="previewError = '无法加载预览'; previewSrc = ''"
           class="preview-media"
           draggable="false"
         />
 
+        <span v-if="videoFailed" role="alert" class="video-error">无法播放此视频</span>
+        <span v-else-if="previewError && !showVideo" role="status" class="video-error preview-error" :title="previewError">
+          {{ previewSrc ? '仅显示缩略图' : '预览不可用，请刷新重试' }}
+        </span>
         <!-- Live 播放切换按钮 -->
         <button
           v-if="file.liveType || file.mediaType === 'vdo'"
           class="live-toggle"
-          @click="showVideo = !showVideo"
+          @click="videoFailed = false; showVideo = !showVideo"
         >
           {{ showVideo ? '🖼 静图' : '▶ 动态' }}
         </button>
@@ -116,10 +122,15 @@ import { queueThumb, queuePreview } from "../composables/useThumbQueue";
 const store = useProjectStore();
 const file = computed(() => store.focusedFile);
 const showVideo = ref(false);
+const videoFailed = ref(false);
 const previewSrc = ref<string>("");
+const previewError = ref("");
 
 let previewRequest = 0;
-watch(() => file.value?.sourcePath, (path, _previous, onCleanup) => {
+watch(file, (item, _previous, onCleanup) => {
+  const path = item?.sourcePath;
+  videoFailed.value = false;
+  previewError.value = "";
   const request = ++previewRequest;
   const controller = new AbortController();
   let fullReady = false;
@@ -127,13 +138,15 @@ watch(() => file.value?.sourcePath, (path, _previous, onCleanup) => {
   previewSrc.value = "";
   if (!path) return;
   const current = () => request === previewRequest && !controller.signal.aborted;
-  queueThumb(path, controller.signal).then((src) => {
+  queueThumb(path, controller.signal, item.revision).then((src) => {
     if (current() && !fullReady) previewSrc.value = src;
   }).catch(() => {});
   const timer = setTimeout(() => {
-    queuePreview(path, controller.signal).then((src) => {
+    queuePreview(path, controller.signal, item.revision).then((src) => {
       if (current()) { fullReady = true; previewSrc.value = src; }
-    }).catch(() => { /* Retain the thumbnail if preview decoding fails. */ });
+    }).catch((error) => {
+      if (current()) previewError.value = String(error || "无法加载预览");
+    });
   }, 100);
   onCleanup(() => { clearTimeout(timer); controller.abort(); });
 }, { immediate: true });
@@ -169,7 +182,7 @@ function maxH() {
   return Math.max(MIN_H, (panelH.value || 760) - 160);
 }
 function clampH(v: number) {
-  return Math.min(maxH(), Math.max(MIN_H, Math.round(v)));
+  return Math.min(maxH(), Math.max(MIN_H, Math.round(Number.isFinite(v) ? v : DEFAULT_H)));
 }
 infoHeight.value = clampH(infoHeight.value);
 
@@ -249,6 +262,7 @@ watch(panelH, () => {
   display: block;
 }
 
+.video-error { position: absolute; top: 8px; background: #181818; color: var(--accent); border-radius: 4px; padding: 4px 8px; font-size: 12px; }
 .live-toggle {
   position: absolute;
   bottom: 8px;
@@ -308,7 +322,7 @@ watch(panelH, () => {
 }
 .info-label {
   min-width: 48px;
-  color: #555;
+  color: var(--text-secondary);
 }
 .info-val {
   overflow: hidden;

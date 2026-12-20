@@ -1,24 +1,37 @@
 import { onMounted, onUnmounted } from "vue";
 import { useProjectStore } from "../stores/project";
 
-export function useKeyboard(cols: () => number) {
+export function ignoreShortcut(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.altKey) return true;
+  if (e.target instanceof HTMLElement && (
+    e.target.isContentEditable || e.target.matches("input, textarea, select") ||
+    (e.target.matches("video") && e.key !== "Escape") ||
+    (e.key === " " && e.target.matches("button, summary"))
+  )) return true;
+  if (e.repeat && !e.key.startsWith("Arrow")) return true;
+  return (e.ctrlKey || e.metaKey) && (e.key.toLowerCase() !== "z" || e.shiftKey);
+}
+
+export function useKeyboard(cols: () => number, focusGrid: () => void) {
   const store = useProjectStore();
 
   function onKey(e: KeyboardEvent) {
-    // ignore when typing in an input
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-    // 大图浏览 / 导出对话框打开时，键盘交给对应组件，网格快捷键挂起
-    if (store.viewerOpen) return;
-    if (store.exportOpen || store.importOpen) return;
+    if (store.modalOpen || ignoreShortcut(e)) return;
 
+    if (e.key.startsWith("Arrow")) focusGrid();
     switch (e.key) {
       case "e":
       case "E":
-        if (store.exportableFiles.length === 0) break;
+        if (!store.canExport) break;
         e.preventDefault();
         store.openExport();
         break;
 
+      case "Enter":
+        if (e.target instanceof HTMLElement && e.target.matches("button, summary")) break;
+        e.preventDefault();
+        store.openViewer(store.focusedIndex);
+        break;
       case "ArrowRight": e.preventDefault(); store.moveFocus(1); break;
       case "ArrowLeft":  e.preventDefault(); store.moveFocus(-1); break;
       case "ArrowDown":  e.preventDefault(); store.moveFocus(cols()); break;
