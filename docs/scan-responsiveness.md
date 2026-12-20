@@ -1,5 +1,7 @@
 # 大图库扫描与预览响应性
 
+2026-12-20 的 Windows 复测记录见[桌面端与 CLI 稳定性复验](./testing/2026-12-20-stability.md)。下方保留 9 月的 macOS 结果，方便对照当时的测试环境。
+
 目标：处理 100GB 以上图库时，让窗口保持可操作，并按可见内容控制解码和传输开销。总文件容量、文件数量、单张像素尺寸是三种独立压力。
 
 ## 实现与取舍
@@ -23,11 +25,11 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 cargo test --manifest-path src-tauri/Cargo.toml scan_20k_files_and_sparse_100gib -- --ignored --nocapture
 ```
 
-浏览器测试需运行 `bun run dev --host 127.0.0.1`，以及可用的 Playwright/Chromium。可通过 PLAYWRIGHT_MODULE 指定现有 Playwright 模块路径，不必修改项目依赖；TIDY_URL 可覆盖默认 1420 地址。截图写入系统临时目录。
+安装锁定依赖后，浏览器测试会自动启动本地 Vite 服务，按顺序运行各组用例并关闭服务。测试使用模拟的 Tauri IPC。
 
 ```sh
-node tests/scan-progress.browser.mjs
-node tests/large-library.browser.mjs
+bunx playwright install chromium
+bun run test:browser
 ```
 
 2026-09-29 本机 macOS 验证：
@@ -43,4 +45,4 @@ node tests/large-library.browser.mjs
 
 在 Windows 使用至少 100GB 的真实 JPG/HEIC/RAW/视频目录，分别验证冷缓存和热缓存：扫描、配对、预热、跳过预热后拖动/缩放/最小化窗口；快速滚动、切换大图、取消后马上打开另一目录，确认无“未响应”和旧进度覆盖。刷新期间标记文件，确认刷新后保留。网络盘/慢盘单独验收。
 
-WIC 第三方编解码器的内部内存与方向处理仍需真实 Windows 验证；256MiB 是解码分配检查预算，并非整个进程的内存硬上限。超出安全预算或缺少解码器时会回退为占位预览。扫描索引仍随文件数量增长；临时磁盘缓存尚无总容量清理策略。此次未修改实况照片嵌入视频协议，超大嵌入视频的读取另需验证。
+WIC 第三方编解码器的内部内存与方向处理仍需多机型样本验证。256MiB 是解码分配检查预算，进程总内存可能更高。超出预算或缺少解码器时会回退为占位预览。扫描索引仍随文件数量增长。临时磁盘缓存尚无总容量清理策略。普通视频和动态照片的嵌入视频现在共用范围读取，超大文件的实际播放仍取决于 WebView 和系统解码器。

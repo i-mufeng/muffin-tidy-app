@@ -6,167 +6,122 @@
 
 **一款 Windows 优先的照片 / 视频「快速筛选 · 去芜存菁」桌面应用**
 
-扫描目录 → 智能识别媒体与 Live Photo → 键盘极速汰选 → 安全导出留存
+扫描目录 → 识别图片、视频与实况 → 标记或移除 → 预演并复制所选文件
 
 <br/>
 
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3-42b883?logo=vuedotjs&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-backend-CE412B?logo=rust&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
-![Platform](https://img.shields.io/badge/Platform-Windows%2011-0078D6?logo=windows&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-6-3178C6?logo=typescript&logoColor=white)
+![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6?logo=windows&logoColor=white)
 ![Release](https://img.shields.io/github/v/release/i-mufeng/muffin-tidy-app?label=release&color=blue)
 
 </div>
 
 ---
 
-## ✨ 这是什么
+## 从一批照片里挑出要保留的作品
 
-整理几千张手机相册时，最痛苦的不是删除，而是**逐张判断该留还是该弃**。Muffin Tidy 把这个流程做成了一条顺滑的流水线：
+1. 在首页选择「打开目录」，或在 Windows 上选择「从手机导入」。扫描结束后可以跳过缩略图预热，直接浏览。
+2. 用方向键选中照片，按空格标记喜欢的作品。按 `D` 从当前工作集移除废片，磁盘上的原件保持不变。在「已移除」页按空格可恢复移除前的状态。
+3. 只想复制精选时，先切到「已标记」，按 `E`，确认导出范围为「仅已标记」。「全部保留」包含未标记和已标记的条目，排除已移除的条目。
+4. 选择已有的独立目标目录，勾选「预演」检查数量与失败项。确认后返回设置，取消勾选「预演」再执行。核对实际写入数量、失败项和警告，再处理备份。
 
-> 选目录 → 递归扫描分类、自动配对 Live Photo → 在虚拟化网格里用键盘飞快标记/剔除 → 一键安全导出保留下来的精华。
-
-整个汰选过程**只在工作集里增删，绝不触碰源文件**；导出阶段也只做**只读复制**，源目录永远安全。
+**筛选决定仅保存在当前工作集。** 刷新目录时，未检测到变化的条目会保留原有状态。返回首页、切换目录或退出程序会丢失本次筛选记录。需要长期保留的结果请先导出。此版本只在本机整理和复制文件，不会自动上传 Immich 或网盘。
 
 <div align="center">
   <img src="./img/Demo-1.png" alt="主界面" width="80%" />
 </div>
 
----
-
-## 🎬 功能速览
+## 浏览与筛选
 
 <table>
   <tr>
     <td width="50%"><img src="./img/Demo-2.png" alt="扫描分类" /></td>
-    <td width="50%"><img src="./img/Demo-3.png" alt="网格汰选" /></td>
+    <td width="50%"><img src="./img/Demo-3.png" alt="网格浏览" /></td>
   </tr>
   <tr>
-    <td align="center"><b>递归扫描 · 智能分类</b><br/>图片 / 视频 / Live Photo 自动归类</td>
-    <td align="center"><b>虚拟化网格 · 键盘汰选</b><br/>上万张图片也能流畅滚动</td>
+    <td align="center">扫描图片、视频和实况</td>
+    <td align="center">网格按需加载缩略图</td>
   </tr>
   <tr>
     <td width="50%"><img src="./img/Demo-4.png" alt="大图浏览" /></td>
-    <td width="50%"><img src="./img/Demo-5.png" alt="Live Photo" /></td>
+    <td width="50%"><img src="./img/Demo-5.png" alt="实况照片" /></td>
   </tr>
   <tr>
-    <td align="center"><b>大图浏览 · 细节预览</b><br/>2048px 高清预览，独立键盘操作</td>
-    <td align="center"><b>Live Photo 配对播放</b><br/>iOS / 华为 / 安卓动态照片全支持</td>
-  </tr>
-  <tr>
-    <td colspan="2"><img src="./img/Demo-6.png" alt="安全导出" /></td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><b>安全导出 · 审计留痕</b><br/>按 <code>年/月/类型</code> 归档复制，自动去重，并写入导出日志</td>
+    <td align="center">大图预览</td>
+    <td align="center">实况照片播放</td>
   </tr>
 </table>
 
----
+| 操作 | 网格 | 大图预览 |
+| --- | --- | --- |
+| 方向键 | 左右移动一项，上下移动一行 | 左或上浏览上一项，右或下浏览下一项 |
+| 双击缩略图或 `Enter` | 打开大图 | — |
+| 空格 | 标记或取消标记，在「已移除」中恢复 | 同网格 |
+| `D` 或 `Delete` | 从工作集移除 | 同网格 |
+| `Ctrl / ⌘ + Z` | 撤销上一步状态变更 | 同网格 |
+| `Ctrl / ⌘ + 滚轮` | 调整缩略图大小 | — |
+| `E` | 打开导出面板，刷新中或「已移除」页不可用 | — |
+| `Esc` | — | 关闭大图 |
 
-## 🚀 核心特性
+按钮或视频控件获得焦点时，部分按键会交给控件处理。扫描或刷新遇到读取警告时，请检查源目录和访问权限。刷新时，已知实况组的任一成员被占用、读取失败，程序会保留上次清单并提示重试。重新配对后，只要一个成员已移除，整组都会排除。仅部分成员已标记的实况组需要重新确认才会进入「仅已标记」范围。
 
-### 📂 智能扫描与分类
-- 递归遍历目录（自动跳过隐藏文件），按扩展名分类为 **图片 / 视频 / Live Photo**
-- 读取拍摄时间与精简 EXIF 信息
-- **Live Photo 自动配对**：将一张照片与它的动态视频融合成单条记录
-  - 优先使用 iOS `ContentIdentifier`（EXIF `0x9999` / `apple-fi`）精确配对
-  - 同目录同名兜底：`.mov` → Apple，`.mp4` → 华为
-  - 安卓 Motion Photo：MP4 内嵌于 JPEG 中，通过 `MicroVideoOffset` 字节偏移读取
+### 识别与解码
 
-### ⚡ 高性能缩略图引擎（Rust）
-- **320px 缩略图 / 2048px 预览**，按 `路径 + 修改时间` 落盘缓存（源文件一改，缓存自动失效）
-- 多级解码兜底：JPEG 走 DCT 降采样快速路径 → 通用格式走 `image` 库 → **HEIC / RAW 走 Windows WIC** → 视频首帧走 Windows Shell → 兜底灰图（永不出现破图标）
-- 全局信号量限流（最多 4 并发），滚动时不会冲垮后端
+- 递归扫描支持的扩展名，跳过以点开头的子目录和文件，以及 Windows 隐藏项和目录联接。优先读取照片拍摄时间或视频创建时间，无法获取时回退到文件修改时间。
+- Apple 实况优先尝试通过元数据标识匹配。缺少标识时，符合条件的同目录同名图片和 MOV 或部分华为、荣耀 MP4 可配成一组。元数据缺失或有多个候选时，请核对分组。安卓动态照片可从带有效 XMP 偏移和 MP4 文件头的 JPEG 播放内嵌视频。
+- 缩略图最长边 320 像素，大图预览最长边 2048 像素。后端最多并发处理两个图像任务，预览缓存保存在系统临时目录的 `mtidy-thumbs` 下。缓存可能包含敏感画面，退出后仍可能保留。
+- Windows 上 HEIC 和 RAW 预览依赖 WIC 编解码器，视频缩略图依赖系统 Shell，视频播放取决于 WebView2 和系统支持的格式。缺少解码器时会提示预览失败或无法播放。请先用其他工具核实原件是否完好。
 
-### ⌨️ 键盘驱动的汰选体验
-| 快捷键 | 作用 |
-| :---: | :--- |
-| `↑` `↓` `←` `→` | 在网格中移动焦点 |
-| `空格` | 标记 / 取消标记当前文件 |
-| `D` / `Delete` | 从工作集中剔除（**不删除磁盘文件**） |
-| `Ctrl + Z` | 撤销上一步状态变更 |
-| `E` | 打开导出对话框 |
-| `Ctrl/⌘ + 滚轮` | 无级缩放缩略图大小 |
+### Windows 手机导入
 
-> 文件状态分为 `正常 / 已标记 / 已剔除`。「剔除」只是移出工作集，**源文件始终安然无恙**。
+用 USB 连接手机，解锁并允许文件传输或信任电脑。选择设备后，程序会统计并复制设备可访问存储目录中的内容，**可能包含照片和视频以外的文件**。请先确认本机临时目录所在磁盘有足够空间。复制过程中可以请求取消，设备正在传输大文件时可能需要等待。
 
-### 🛡️ 安全导出（绝不破坏源数据）
-导出会把保留的文件**复制**到目标目录，按 `目标/YYYY/MM/{Img|Vdo|Lpo}-时间戳-序号.ext` 归档（可关闭归档改为平铺复制）。Rust 侧强约束、单元测试覆盖的安全不变量：
+Windows 会核对复制状态和文件数量。媒体文件若为空，程序会报告导入失败。空的非媒体文件可以保留。此检查无法验证设备与本地副本的字节完全一致。
 
-- **绝不写入源树**：拒绝目标 == 源、目标在源内、源在目标内
-- **绝不覆盖**：仅 `std::fs::copy` 复制，目标已存在则用序号另寻空位
-- **完整保真**：字节级复制保留所有头信息（EXIF / XMP / 容器），并用 `filetime` 还原修改/访问时间
-- **SHA-256 去重**：批内去重 + 目标冲突跳过
-- **审计留痕**：每次正式导出在目标根目录写入 `muffin-tidy-export-{时间戳}.log`，逐条记录 `[导出] / [重复] / [冲突] / [失败]`
+导入成功后，工作集读取 `%TEMP%\muffin-tidy-import\session-*` 中的副本。返回首页不会主动删除成功导入的文件。系统清理临时目录可能使副本丢失，请保留手机原件，另行完成持久备份。取消或导入失败时程序会尝试清理本次临时目录，清理失败时请留意提示。
 
----
+## 导出与数据安全
 
-## 🧱 技术架构
+<img src="./img/Demo-6.png" alt="导出面板" width="80%" />
 
-```
-┌─────────────────────────────┐         ┌──────────────────────────────┐
-│        前端 (src/)           │  IPC    │      后端 (src-tauri/src/)    │
-│  Vue 3 + Pinia + Tailwind v4 │ ◄─────► │        Rust + Tauri 2        │
-│                              │ invoke  │                              │
-│  • ThumbnailGrid (virtua)    │         │  • scanner.rs   扫描/配对     │
-│  • Lightbox 大图浏览          │         │  • thumb.rs     缩略图/预览   │
-│  • ExportDialog 导出          │         │  • livephoto.rs XMP/EXIF 解析 │
-│  • Pinia 单一状态机           │         │  • export.rs    安全导出      │
-└─────────────────────────────┘         └──────────────────────────────┘
-        无 vue-router，App.vue 按 phase 枚举切换视图
-   idle → scanning → preloading → ready 驱动整个界面流转
-```
+- **目录和命名**　源目录与目标目录必须彼此独立。默认按年月归档，例如 `2025/07/Img-20250704101530-01.jpg`。图片、视频、实况分别使用 `Img`、`Vdo`、`Lpo` 前缀。关闭归档后平铺并保留原名，重名时可能增加序号。
+- **去重范围**　开启智能去重后，批内按整组成员的 SHA-256 判断重复，目标侧只比较当前命名规则下的候选文件。目标中其他名字、其他目录里的相同内容仍可能再次复制。关闭去重时，冲突文件也会另取序号，已有文件不会被覆盖。
+- **预演**　会读取源文件和候选目标文件，计算计划及跳过数量，不写入目标目录或导出日志。预演后磁盘空间、权限、文件内容仍可能变化。
+- **完整性检查**　每个文件先复制到目标目录中的临时文件，读回校验后再落位。复制保留原始字节，包括 EXIF、XMP 和可能存在的位置数据。双文件实况按一项统计，实际可能复制两个文件。请避免其他程序同时写入目标目录。两次落位之间若中断，可能只写入一个成员。保留源文件，检查失败项，开启去重后用相同命名方式重试。支持删除挂起标记的 Windows 文件系统会在进程异常终止时回收仍带标记的暂存文件。突然断电、其他文件系统或提交前的短暂窗口仍可能留下 `.mtidy-*.partial`。程序不会批量清理这些文件。
+- **日志隐私**　正式导出会尝试在目标根目录写入 `muffin-tidy-export-*.log`，记录操作和汇总。日志含本机源路径和目标路径。分享目录或同步网盘前，请检查日志和照片中的隐私信息。
 
-**技术栈**：Tauri 2 · Vue 3 `<script setup>` · Pinia · Tailwind v4 · TypeScript · Vite
+## 开发与验证
 
-> **Windows 解码是关键依赖**：HEIC / RAW（WIC）与视频首帧（Shell）均为 `#[cfg(windows)]` 实现，依赖 COM/MTA。非 Windows 平台这些格式会直接回退到灰图占位。
+Windows 开发环境需安装 Rust 稳定工具链、Visual Studio C++ 构建工具、WebView2、Bun 和 Node.js 22.12 或更新版本。以下命令在仓库根目录运行。
 
----
-
-## 🛠️ 开发与构建
-
-> `tauri.conf.json` 将 `bun run dev` / `bun run build` 硬编码为生命周期钩子，因此 **PATH 上需要有 `bun`**；Tauri CLI 本身可用任意包管理器调用。
-
-| 命令 | 说明 |
-| :--- | :--- |
-| `bun run tauri dev` | 启动完整应用（Vite 1420 端口 + 原生窗口，双端热重载） |
-| `bun run dev` | 仅前端（浏览器，1420 端口），多数后端能力不可用 |
-| `bun run tauri build` | 打包各平台安装包 |
-| `bun run build` | 类型检查门禁：`vue-tsc --noEmit && vite build` |
-| `cargo check` / `cargo build` | 在 `src-tauri/` 内做 Rust 侧检查 |
-
-```bash
-# 克隆后首次运行
-bun install
+```powershell
+bun install --frozen-lockfile
 bun run tauri dev
 ```
 
-> ⚠️ 当前**尚未接入测试框架**，`bun test` / `cargo test` 暂无实际用例。
+| 命令 | 用途 |
+| --- | --- |
+| `bun run dev` | 启动 Vite 前端，默认端口 1420。普通浏览器没有原生文件和设备接口 |
+| `bun run test` | 测试工作集状态、扫描进度及媒体请求队列 |
+| `bunx playwright install chromium` | 为锁定的 Playwright 安装测试浏览器 |
+| `bun run test:browser` | 自动启动 Vite，串行运行手机导入、大图库、扫描、工作集与导出浏览器测试 |
+| `bun run build` | 运行 `vue-tsc --noEmit` 和 Vite 生产构建 |
+| `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib` | 运行 Rust 后端回归测试 |
+| `bun run tauri build --no-bundle -- --locked` | 自动执行前端构建，并生成独立可执行文件 |
 
----
+浏览器测试使用模拟的 Tauri IPC。对真实手机、系统解码器、WebView2 播放和磁盘吞吐量仍需进行原生验证。手动运行 [Release 工作流](./.github/workflows/release.yml) 只做回归与构建检查。推送匹配的版本标签才会发布通过检查的 Windows x64 便携版。
 
-## 📁 目录结构
+## 代码导航
 
-```
-muffin-tidy-app/
-├─ src/                       # Vue 前端
-│  ├─ components/             # ThumbnailGrid / Lightbox / ExportDialog / TitleBar ...
-│  ├─ composables/            # useKeyboard / useThumbQueue ...
-│  └─ stores/project.ts       # 单一 Pinia 状态机（全应用状态）
-├─ src-tauri/src/             # Rust 后端
-│  ├─ lib.rs                  # 注册命令 / 插件 / mtidy-mphoto 协议
-│  ├─ scanner.rs              # 扫描 + Live Photo 配对
-│  ├─ livephoto.rs            # XMP/EXIF 字节级解析
-│  ├─ thumb.rs                # 缩略图 / 预览 + 磁盘缓存
-│  └─ export.rs               # 安全导出 + 审计日志
-└─ img/                       # 文档示意图
-```
-
----
-
-<div align="center">
-
-由 🦀 Rust + 💚 Vue 强力驱动 · 仅整理，不破坏
-
-</div>
+| 路径 | 职责 |
+| --- | --- |
+| [src/stores/project.ts](./src/stores/project.ts) | Pinia 工作集、筛选状态、刷新和撤销 |
+| [src/components](./src/components) · [src/composables](./src/composables) | 网格、大图、导出面板、键盘和媒体请求队列 |
+| [lib.rs](./src-tauri/src/lib.rs) · [stream.rs](./src-tauri/src/stream.rs) | 原生命令、访问控制和视频范围读取 |
+| [scanner.rs](./src-tauri/src/scanner.rs) · [livephoto.rs](./src-tauri/src/livephoto.rs) | 媒体扫描、元数据和实况识别 |
+| [thumb.rs](./src-tauri/src/thumb.rs) · [portable.rs](./src-tauri/src/portable.rs) | 预览缓存和 Windows 手机导入 |
+| [export.rs](./src-tauri/src/export.rs) | 导出计划、校验、复制和日志 |
+| [docs/INDEX.md](./docs/INDEX.md) | 设计与开发文档 |

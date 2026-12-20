@@ -34,20 +34,18 @@
 
 未进行 Windows 真机手机连接、信任授权、断线、磁盘满及大量文件传输验收。
 
-Windows 模块校验命令（临时 crate 保留于本机临时目录）：
+当时用临时 crate 直接引用工作区的 `portable.rs`。复验该模块时将 `CHECK_MANIFEST` 指向临时 crate 的清单文件。
 
 ```bash
-CARGO_TARGET_DIR=/Users/mufeng/Code/Githb/muffin-tidy-app/src-tauri/target cargo check --offline --manifest-path /var/folders/3s/35wj2l453l53yz7nbkylzpbh0000gn/T/tidy-portable-check-ah6e9hzv/Cargo.toml --target x86_64-pc-windows-msvc
+CARGO_TARGET_DIR="$PWD/src-tauri/target" cargo check --offline --manifest-path "$CHECK_MANIFEST" --target x86_64-pc-windows-msvc
 ```
 
-浏览器回归复现（先启动 Vite，再另开终端运行；本机捆绑 Playwright 路径）：
+目前浏览器回归可以用仓库自带的脚本启动，包含原先的设备导入用例。
 
 ```bash
-bun run dev --host 127.0.0.1 --port 1420
-```
-
-```bash
-TIDY_URL=http://127.0.0.1:1420 PLAYWRIGHT_MODULE=/Users/mufeng/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs node tests/device-import.browser.mjs
+bun install --frozen-lockfile
+bunx playwright install chromium
+bun run test:browser
 ```
 
 2026-09-29 本地最终输出：`PASS: browser IPC mocks ... successful import-to-scan-to-workspace ... no page errors.` 成功场景断言扫描路径等于导入返回的临时目录，再由模拟空媒体结果进入工作区。桌面和 390px 截图写入 `os.tmpdir()` 的 `tidy-phone-desktop.png` / `tidy-phone-narrow.png`，已查看；320px 检查弹窗边界无横向溢出。
