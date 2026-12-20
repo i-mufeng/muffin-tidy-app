@@ -5,13 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use walkdir::WalkDir;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "snake_case")]
-pub enum MediaType {
-    Img,
-    Vdo,
-    Lpo,
-}
+pub use tidy_core::MediaType;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
@@ -36,14 +30,7 @@ pub struct ScannedFile {
     pub exif_info: std::collections::HashMap<String, String>,
 }
 
-pub(crate) const IMG_EXTS: &[&str] = &[
-    "jpg", "jpeg", "jpe", "png", "gif", "bmp", "tif", "tiff", "heic", "heif", "webp", "cr2", "cr3",
-    "nef", "nrw", "arw", "srf", "sr2", "dng", "orf", "rw2", "raf", "pef", "ptx", "rwl", "srw",
-];
-pub(crate) const VDO_EXTS: &[&str] = &[
-    "mp4", "m4v", "mov", "avi", "mkv", "3gp", "3g2", "mpeg", "mpg", "mpe", "webm", "wmv", "flv",
-    "mts", "m2ts",
-];
+pub(crate) use tidy_core::format::{IMG_EXTS, VDO_EXTS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanProgress {
@@ -255,11 +242,7 @@ pub fn scan_with_warnings(
             .map(|e| e.to_lowercase())
             .unwrap_or_default();
 
-        let media_type = if IMG_EXTS.contains(&ext.as_str()) {
-            MediaType::Img
-        } else if VDO_EXTS.contains(&ext.as_str()) {
-            MediaType::Vdo
-        } else {
+        let Some(media_type) = tidy_core::format::classify_extension(&ext) else {
             continue;
         };
 

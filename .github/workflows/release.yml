@@ -77,6 +77,10 @@ jobs:
           if ($fixtures.Count -ne 1 -or $fixtures[0].source -notmatch '^git\+https://github\.com/i-mufeng/muffin-tidy\.git\?rev=([0-9a-f]{40})#\1$') {
             throw "Expected one fixture source pinned by full revision"
           }
+          $core = @($meta.packages | Where-Object name -eq 'tidy-core')
+          if ($core.Count -ne 1 -or $core[0].source -cne $fixtures[0].source) {
+            throw "Expected exactly one tidy-core at the fixture revision"
+          }
           $fixtureRoot = Split-Path -Parent $fixtures[0].manifest_path
           $tree = git -C $fixtureRoot rev-parse HEAD:tests/fixtures/library-v1
           if ($LASTEXITCODE -or $tree -ne (Get-Content .github/library-v1.tree -Raw).Trim()) { throw "Unexpected library-v1 contents" }
