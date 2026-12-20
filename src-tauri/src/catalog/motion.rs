@@ -246,10 +246,13 @@ mod tests {
         )?["session"]
             .clone();
         let cat = &mut state.current.as_mut().unwrap().catalog;
+        // The Windows runner can expose TEMP through an 8.3 alias. Match the
+        // native folder grant by passing a canonical root to both intake steps.
+        let source = dunce::canonicalize(src.path())?;
         let batch = cat
-            .inventory_source("scan", src.path(), &Default::default())?
+            .inventory_source("scan", &source, &Default::default())?
             .batch_id;
-        cat.start_import("copy", &batch, src.path())?;
+        cat.start_import("copy", &batch, &source)?;
         cat.assemble(&batch)?;
         let mut requests = HashMap::new();
         let mut path = None;
