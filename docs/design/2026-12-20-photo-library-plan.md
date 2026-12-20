@@ -2,7 +2,7 @@
 
 2026-12-20 · 设计复审定稿 · 配套[技术设计](./2026-12-19-photo-library-design.md)
 
-当前发布基线为 [CLI v0.1.7](https://github.com/i-mufeng/muffin-tidy/tree/v0.1.7) 与 [App v0.2.3](https://github.com/i-mufeng/muffin-tidy-app/tree/v0.2.3)。下表都是待开发任务，标出的路径表示预期改动范围。验收编号指向主设计[第 11 节](./2026-12-19-photo-library-design.md#acceptance)。本轮没有新增命令、依赖或数据库。
+当前发布基线为 [CLI v0.1.7](https://github.com/i-mufeng/muffin-tidy/tree/v0.1.7) 与 [App v0.2.3](https://github.com/i-mufeng/muffin-tidy-app/tree/v0.2.3)。开发分支已完成 C01–C05，见 [P0 验收与复测](../testing/2026-12-20-p0.md)。下文保留原任务顺序及验收要求。后续从 L01 开始。验收编号指向主设计[第 11 节](./2026-12-19-photo-library-design.md#acceptance)。
 
 ## 1. 第一批开发从哪开始
 
