@@ -46,6 +46,7 @@ interface ScanResult {
 }
 
 const PRELOAD_LIMIT = 48;
+const MAPPING_SLICE_MS = 8;
 
 interface ScanBatch { files: ScanResult[]; total: number; done: boolean; warnings?: string[] }
 
@@ -96,10 +97,15 @@ export const useProjectStore = defineStore("project", () => {
 
   const focusedFile = computed(() => visibleFiles.value[focusedIndex.value] ?? null);
 
-  async function appendScanResults(results: ScanResult[], requestId: number, mapped: ProjectFile[], total: number) {
+  async function appendScanResults(results: ScanResult[], requestId: number, mapped: ProjectFile[], total: number,
+    slice: { until: number }) {
     for (let offset = 0; offset < results.length; offset += 500) {
-      // Allow painting and cancellation between batches, including before the first batch.
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      // Yield before the first batch and between short time slices. A scan
+      // can deliver hundreds of small batches faster than WebView timers.
+      if (performance.now() >= slice.until) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        slice.until = performance.now() + MAPPING_SLICE_MS;
+      }
       if (requestId !== scanRequestId) return null;
       mapped.push(...results.slice(offset, offset + 500).map((r, index) => shallowReactive<ProjectFile>({
         order: mapped.length + index,
@@ -140,6 +146,7 @@ export const useProjectStore = defineStore("project", () => {
 
   async function scanFiles(path: string, requestId: number): Promise<ProjectFile[] | null> {
     const mapped: ProjectFile[] = [];
+    const slice = { until: 0 };
     let processing = Promise.resolve();
     let finish!: () => void;
     let fail!: (error: unknown) => void;
@@ -159,7 +166,7 @@ export const useProjectStore = defineStore("project", () => {
           throw new Error("扫描结果不完整，请重新扫描");
         }
         scanProgress.value = { stage: "loading", current: mapped.length, total };
-        await appendScanResults(batch.files, requestId, mapped, total);
+        await appendScanResults(batch.files, requestId, mapped, total, slice);
         if (batch.warnings) warnings = warnings.concat(batch.warnings);
       });
       processing.catch(fail);

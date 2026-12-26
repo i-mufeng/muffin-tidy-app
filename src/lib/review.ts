@@ -123,13 +123,21 @@ export function frameTime(frame: FrameTime) {
 // Native labels are independently shuffled on every uncached preview.
 // Check identities and slots, never the display order or the file name.
 export function previewMatches(input: PreviewInput, plan: ReviewPlan) {
-  if (plan.groups.length !== (input.pilot ? 1 : input.groups.length)) return false;
+  if (!plan.plan_id || !plan.digest || !Number.isSafeInteger(plan.expires_at) ||
+      !plan.groups.length || plan.groups.length > 8 || plan.groups.length !== (input.pilot ? 1 : input.groups.length) ||
+      new Set(plan.groups.map(g => g.request_id)).size !== plan.groups.length ||
+      plan.calls !== plan.groups.filter(g => g.mode === "send").length ||
+      !Number.isSafeInteger(plan.reserve_micro) ||
+      plan.reserve_micro !== plan.groups.reduce((sum, g) => sum + g.reserve_micro, 0)) return false;
   return plan.groups.every((g, index) => {
     const requested = input.groups[index];
     const count = requested?.selected.length ?? (input.pilot === "pair" ? 2 : 4);
     const frames = requested?.frames ?? [];
-    if (count < 2 || count > 4 || count !== g.pictures.length ||
-        (g.mode === "send" && requested && requested.mode !== "send") ||
+    if (!g.request_id || count < 2 || count > 4 || count !== g.pictures.length ||
+        !Number.isSafeInteger(g.reserve_micro) || (g.mode === "send" ? g.reserve_micro <= 0 : g.reserve_micro !== 0) ||
+        !Object.prototype.hasOwnProperty.call(modes, g.mode) || (requested && (g.refresh !== requested.refresh ||
+          (g.mode === "send" && requested.mode !== "send") ||
+          (requested.mode === "local_only" && g.mode !== "local_only"))) ||
         g.scope !== (frames.length ? "with_frames" : "cover_only") ||
         !Number.isSafeInteger(g.frame_micro) || g.frame_micro < 0 || g.frame_micro > g.reserve_micro ||
         (g.mode === "send" && frames.length > 0) !== (g.frame_micro > 0)) return false;

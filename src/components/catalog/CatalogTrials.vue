@@ -89,7 +89,7 @@
         <p v-else-if="!pageReady" role="status">正在载入当前页 {{ loaded }} / {{ expected }}</p>
         <p v-else-if="!ready" role="status">查看全组所有画面后可提交首选。</p>
         <p v-else class="lib-muted">选出一张首选{{ active.split === "train" ? "。" : "，首选自动计入可接受。可另外勾选多张可接受、必留。" }}</p>
-        <div v-if="active.motion && !group.blocked && pages > 1" class="lib-row">
+        <div v-if="!group.blocked && pages > 1" class="lib-row">
           <button :disabled="lib.busy || !pageReady || !offset" @click="showPage(active, group, offset - PAGE)">上页画面</button>
           <span>第 {{ offset / PAGE + 1 }} / {{ pages }} 页 · 已查看 {{ viewed.size }} 页</span>
           <button :disabled="lib.busy || !pageReady || offset + PAGE >= group.members.length" @click="showPage(active, group, offset + PAGE)">下页画面</button>
@@ -151,11 +151,10 @@ const images = ref<string[][]>([]);
 const PAGE = 8;
 const offset = ref(0);
 const viewed = ref(new Set<number>());
-const pages = computed(() => active.value?.motion ? Math.ceil((group.value?.members.length ?? 0) / PAGE) : 1);
-const currentMembers = computed(() => {
-  const all = group.value?.members ?? [];
-  return active.value?.motion ? all.slice(offset.value, offset.value + PAGE) : all;
-});
+// Both modes can contain up to 1,024 members. Keep only this page's JPEGs,
+// retaining selections by asset ID and completion by page until the vote.
+const pages = computed(() => Math.ceil((group.value?.members.length ?? 0) / PAGE));
+const currentMembers = computed(() => group.value?.members.slice(offset.value, offset.value + PAGE) ?? []);
 const expected = computed(() => currentMembers.value.length * (active.value?.motion ? 3 : 1));
 const failed = ref(false);
 const loaded = ref(0);

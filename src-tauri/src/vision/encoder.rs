@@ -54,18 +54,33 @@ pub struct Pack {
     _leases: Vec<File>,
 }
 const PINS: &str = include_str!("approved.txt");
+const MAX_MANIFEST: u64 = 64 * 1024;
+
+fn manifest_bytes(path: &Path) -> Result<Vec<u8>> {
+    let info = path.symlink_metadata()?;
+    ensure!(
+        info.is_file() && info.len() <= MAX_MANIFEST,
+        "清单无效或过大"
+    );
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_MANIFEST + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_MANIFEST, "清单过大");
+    Ok(bytes)
+}
+
 impl Pack {
     pub fn open(root: &Path) -> Result<Self> {
         let (_, identity) = tidy_catalog::directory_identity(root)?;
         let path = root.join("manifest.json");
-        ensure!(path.metadata()?.len() <= 64 * 1024, "清单过大");
-        let bytes = std::fs::read(&path)?;
+        let bytes = manifest_bytes(&path)?;
         let digest = hex::encode(Sha256::digest(&bytes));
         ensure!(
             PINS.lines().any(|l| l.trim() == digest),
             "此离线包未经本版核准"
         );
-        let mut leases = vec![verified(&path, &digest, 65536)?];
+        let mut leases = vec![verified(&path, &digest, MAX_MANIFEST)?];
         let m: Manifest = serde_json::from_slice(&bytes)?;
         ensure!(
             m.protocol == 1
@@ -83,13 +98,14 @@ impl Pack {
         ] {
             ensure!(m.files.contains_key(name), "模型包不完整");
         }
-        ensure!(
-            std::fs::read_dir(root)?
-                .collect::<std::io::Result<Vec<_>>>()?
-                .len()
-                == m.files.len() + 1,
-            "模型包目录存在未核验文件"
-        );
+        // Bound enumeration even when a user points at a huge directory.
+        let mut count = 0;
+        for item in std::fs::read_dir(root)? {
+            item?;
+            count += 1;
+            ensure!(count <= m.files.len() + 1, "模型包目录存在未核验文件");
+        }
+        ensure!(count == m.files.len() + 1, "模型包缺少文件");
         let mut fixture = Vec::new();
         for (name, sha) in &m.files {
             ensure!(
@@ -214,8 +230,9 @@ fn receive<T>(channel: &Receiver<T>, timeout: Duration, live: &impl Fn() -> bool
     let started = Instant::now();
     loop {
         ensure!(live(), "已停止推理");
-        ensure!(started.elapsed() < timeout, "本地推理超时");
-        match channel.recv_timeout(Duration::from_millis(40)) {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        ensure!(!remaining.is_zero(), "本地推理超时");
+        match channel.recv_timeout(remaining.min(Duration::from_millis(40))) {
             Ok(v) => return Ok(v),
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => bail!("本地推理进程已中断"),
@@ -253,8 +270,11 @@ impl Worker {
             use std::os::windows::process::CommandExt;
             let system = std::env::var_os("SystemRoot").context("缺少系统目录")?;
             let sys = Path::new(&system).join("System32");
-            // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
-            cmd.creation_flags(0x08000000 | 0x4000)
+            // Pace work before dispatch. A below-normal process can starve on
+            // a busy host even after dispatch, including its pipe and startup
+            // handshake. ORT is bounded to two threads with spinning off.
+            use windows::Win32::System::Threading::{CREATE_NO_WINDOW, NORMAL_PRIORITY_CLASS};
+            cmd.creation_flags((CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS).0)
                 .env("SystemRoot", &system)
                 .env("WINDIR", &system)
                 .env("PATH", std::env::join_paths([&pack.root, &sys])?);
@@ -448,6 +468,17 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("参考"));
+        Ok(())
+    }
+    #[test]
+    fn manifest_reader_rejects_non_files_and_oversize_inputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(manifest_bytes(dir.path()).is_err());
+        let path = dir.path().join("manifest.json");
+        File::create(&path)?.set_len(MAX_MANIFEST)?;
+        assert_eq!(manifest_bytes(&path)?.len() as u64, MAX_MANIFEST);
+        File::create(&path)?.set_len(MAX_MANIFEST + 1)?;
+        assert!(manifest_bytes(&path).is_err());
         Ok(())
     }
     #[test]

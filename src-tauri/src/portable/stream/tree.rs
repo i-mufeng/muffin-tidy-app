@@ -166,9 +166,13 @@ impl Grant {
         while let Some((handle, path, covered)) = stack.pop() {
             ensure!(!cancelled(), "已取消设备枚举");
             ensure!(path.matches('/').count() < 128, "设备目录层级异常");
-            if !seen.insert(handle.clone()) {
-                continue;
-            }
+            // Explicit overlapping selections are merged before traversal.
+            // Repeating a physical handle during enumeration is ambiguous:
+            // it can be a device cycle or a second item silently omitted.
+            ensure!(
+                seen.insert(handle.clone()),
+                "设备条目标识重复或目录循环，请重新枚举"
+            );
             let include = covered || selected.contains(&handle);
             // A directory error is a recorded gap, never an empty successful
             // folder. Traversal continues for the other selected directories.
@@ -181,6 +185,7 @@ impl Grant {
                 continue;
             };
             for child in nodes {
+                ensure!(!cancelled(), "已取消设备枚举");
                 let take = include || selected.contains(&child.id);
                 if !take && !ancestors.contains(&child.id) {
                     continue;
@@ -205,7 +210,11 @@ impl Grant {
                 };
                 if child.is_folder {
                     stack.push((child.id, next, take));
-                } else if take && seen.insert(child.id.clone()) {
+                } else if take {
+                    ensure!(
+                        seen.insert(child.id.clone()),
+                        "设备条目标识重复，请重新枚举"
+                    );
                     scan.entries.push(Entry {
                         path: next,
                         gap: false,
@@ -237,6 +246,8 @@ mod tests {
         missing: bool,
         locked: bool,
         local: bool,
+        duplicate: bool,
+        cycle: bool,
     }
     impl Tree for Device {
         fn children(&mut self, parent: Option<&str>) -> Result<Vec<PortableEntry>> {
@@ -248,6 +259,8 @@ mod tests {
                 )],
                 Some("D") => vec![node("A", "DCIM", true), node("B", "Album", true)],
                 Some("A") => vec![node(if self.missing { "new" } else { "1" }, "a.jpg", false)],
+                Some("B") if self.cycle => vec![node("B", "cycle", true)],
+                Some("B") if self.duplicate => vec![node("1", "another.jpg", false)],
                 Some("B") if !self.locked => {
                     let mut child = node("2", "a.jpg", false);
                     child.is_filesystem = self.local;
@@ -285,6 +298,20 @@ mod tests {
         dev.local = true;
         let scan = grant.scan(&mut dev, "s", &paths, &|| false)?;
         assert!(scan.entries.iter().any(|e| e.gap && e.path == "Album"));
+        Ok(())
+    }
+    #[test]
+    fn device_cycles_and_duplicate_handles_cannot_silently_drop_items() -> Result<()> {
+        let mut dev = Device::default();
+        let mut grant = Grant::default();
+        let root = grant.browse(&mut dev, "s", None)?[0].token.clone();
+        let dirs = grant.browse(&mut dev, "s", Some(&root))?;
+        let selection = [dirs[0].token.clone(), dirs[1].token.clone()];
+        dev.cycle = true;
+        assert!(grant.scan(&mut dev, "s", &selection, &|| false).is_err());
+        dev.cycle = false;
+        dev.duplicate = true;
+        assert!(grant.scan(&mut dev, "s", &selection, &|| false).is_err());
         Ok(())
     }
     #[test]

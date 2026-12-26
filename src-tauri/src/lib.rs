@@ -328,19 +328,21 @@ async fn preload_thumbnails(
         return Ok(());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        use rayon::prelude::*;
         // 计数和发送共用一把锁，两个工作线程也不会发送倒序进度。
         let progress = std::sync::Mutex::new((0usize, std::time::Instant::now()));
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .map_err(|e| e.to_string())?;
-        pool.install(|| {
-            paths.par_iter().try_for_each(|p| -> Result<(), String> {
+        // Do not run permit holders as Rayon tasks. A nested JPEG decode
+        // can yield to another preload, which then waits on its own permit.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let preload = || -> Result<(), String> {
+            while let Some(p) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
                 if SCAN_GENERATION.load(Ordering::Relaxed) != generation {
                     return Ok(());
                 }
-                let permit = ImagePermit::acquire();
+                let Some(permit) = ImagePermit::background_while(|| {
+                    SCAN_GENERATION.load(Ordering::Relaxed) == generation
+                }) else {
+                    return Ok(());
+                };
                 // 等待并发名额期间也可能已经取消或切换了目录。
                 if SCAN_GENERATION.load(Ordering::Relaxed) != generation {
                     return Ok(());
@@ -364,8 +366,16 @@ async fn preload_thumbnails(
                     });
                     progress.1 = std::time::Instant::now();
                 }
-                Ok(())
-            })
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| -> Result<(), String> {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, preload);
+            let result = preload();
+            if let Ok(worker) = worker {
+                worker.join().map_err(|_| "预热线程已退出".to_string())??;
+            }
+            result
         })?;
         if generation != SCAN_GENERATION.load(Ordering::Relaxed) {
             return Err("预热已取消".to_string());
@@ -377,37 +387,149 @@ async fn preload_thumbnails(
 }
 
 // 限制大图解码的并发数；等待发生在 blocking 线程，不阻塞窗口事件循环。
-static IMAGE_JOBS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
-static IMAGE_READY: std::sync::Condvar = std::sync::Condvar::new();
+#[derive(Default)]
+struct ImageJobs {
+    active: usize,
+    previews: usize,
+    queued_previews: usize,
+    queued_background: usize,
+    consecutive_previews: usize,
+    last_preview: Option<std::time::Instant>,
+}
+impl ImageJobs {
+    fn can_run(&self, foreground: bool) -> bool {
+        // Prioritize clicks, but let an already queued background job take
+        // one slot after a run of previews even on a continuous scroll.
+        let background_due = self.queued_background > 0 && self.consecutive_previews >= 16;
+        self.active < 2
+            && if foreground {
+                !background_due
+            } else {
+                self.queued_previews == 0 || background_due
+            }
+    }
+
+    fn wake_next(&self) {
+        if self.queued_previews > 0 && self.can_run(true) {
+            PREVIEW_READY.notify_one();
+        } else if self.queued_background > 0 && self.can_run(false) {
+            BACKGROUND_READY.notify_one();
+        }
+    }
+
+    fn preview_pending(&self) -> bool {
+        self.previews != 0 || self.queued_previews != 0
+    }
+}
+static IMAGE_JOBS: std::sync::LazyLock<std::sync::Mutex<ImageJobs>> =
+    std::sync::LazyLock::new(Default::default);
+static PREVIEW_READY: std::sync::Condvar = std::sync::Condvar::new();
+static BACKGROUND_READY: std::sync::Condvar = std::sync::Condvar::new();
 
 struct ImagePermit {
     foreground: bool,
 }
 impl ImagePermit {
     fn acquire() -> Self {
-        Self::reserve(true)
-    }
-    fn background() -> Self {
-        Self::reserve(false)
-    }
-    fn reserve(foreground: bool) -> Self {
-        let mut active = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        while *active >= 2 {
-            active = IMAGE_READY.wait(active).unwrap_or_else(|e| e.into_inner());
+        let mut jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.queued_previews += 1;
+        while !jobs.can_run(true) {
+            jobs = PREVIEW_READY.wait(jobs).unwrap_or_else(|e| e.into_inner());
         }
-        *active += 1;
-        Self { foreground }
+        jobs.queued_previews -= 1;
+        jobs.previews += 1;
+        if jobs.queued_background > 0 {
+            jobs.consecutive_previews += 1;
+        }
+        jobs.active += 1;
+        // Both slots may have been returned before the last waiter woke up.
+        jobs.wake_next();
+        Self { foreground: true }
+    }
+    #[cfg(test)]
+    fn background() -> Self {
+        Self::background_while(|| true).unwrap()
+    }
+    fn background_while(live: impl Fn() -> bool) -> Option<Self> {
+        if !live() {
+            return None;
+        }
+        let mut jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.queued_background += 1;
+        while !jobs.can_run(false) {
+            let (guard, _) = BACKGROUND_READY
+                .wait_timeout(jobs, std::time::Duration::from_millis(40))
+                .unwrap_or_else(|e| e.into_inner());
+            // Cancellation may take its own gate. Never call it under the queue lock.
+            drop(guard);
+            let cancelled = !live();
+            jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if cancelled {
+                jobs.queued_background -= 1;
+                if jobs.queued_background == 0 {
+                    jobs.consecutive_previews = 0;
+                }
+                jobs.wake_next();
+                return None;
+            }
+        }
+        jobs.queued_background -= 1;
+        jobs.consecutive_previews = 0;
+        jobs.active += 1;
+        jobs.wake_next();
+        drop(jobs);
+        let permit = Self { foreground: false };
+        live().then_some(permit)
     }
 }
 impl Drop for ImagePermit {
     fn drop(&mut self) {
-        let mut active = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         if self.foreground {
-            vision::preview_finished();
+            jobs.previews -= 1;
+            jobs.last_preview = Some(std::time::Instant::now());
         }
-        *active -= 1;
-        IMAGE_READY.notify_one();
+        jobs.active -= 1;
+        jobs.wake_next();
     }
+}
+
+#[test]
+fn cancellation_leaves_the_queue_even_if_both_decoders_stay_busy() {
+    let first = ImagePermit::acquire();
+    let second = ImagePermit::acquire();
+    let polls = std::cell::Cell::new(0);
+    assert!(ImagePermit::background_while(|| {
+        polls.set(polls.get() + 1);
+        polls.get() == 1
+    })
+    .is_none());
+    assert_eq!(polls.get(), 2);
+    drop((first, second));
+    assert!(ImagePermit::background_while(|| true).is_some());
+}
+
+#[test]
+fn pending_previews_take_the_next_free_decode_slot() {
+    let mut jobs = ImageJobs {
+        active: 2,
+        queued_previews: 1,
+        ..Default::default()
+    };
+    assert!(!jobs.can_run(true));
+    jobs.active -= 1;
+    assert!(jobs.preview_pending() && jobs.can_run(true));
+    assert!(!jobs.can_run(false));
+    jobs.queued_background = 1;
+    jobs.consecutive_previews = 16;
+    assert!(!jobs.can_run(true) && jobs.can_run(false));
+    jobs.queued_background = 0;
+    jobs.consecutive_previews = 0;
+    jobs.queued_previews = 0;
+    jobs.previews = 1;
+    assert!(jobs.preview_pending() && jobs.can_run(false));
+    jobs.previews = 0;
+    assert!(!jobs.preview_pending());
 }
 
 #[tauri::command]

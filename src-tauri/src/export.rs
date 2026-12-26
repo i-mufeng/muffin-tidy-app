@@ -11,7 +11,7 @@ use tidy_core::{
     copy::{execute_copy, unchanged_copy},
     paths::independent,
     plan::{Member, Naming, Options, Placement, Planner},
-    staging::hash_reader,
+    staging::{hash_reader, outside_libraries},
     CopyOutcome, Policy,
 };
 
@@ -82,6 +82,7 @@ pub fn validate_target(target: &Path, source_dir: &Path) -> Result<(PathBuf, Pat
         independent(&target, &source),
         "目标目录和源目录必须彼此独立"
     );
+    outside_libraries(&target)?;
     Ok((target, source))
 }
 
@@ -95,7 +96,12 @@ fn output_dir(
     ensure!(is_direct_path(root) && root.is_dir(), "目标目录已变化");
     let mut dir = root.to_owned();
     if organize {
-        for component in [time.format("%Y").to_string(), time.format("%m").to_string()] {
+        let year = time.format("%Y").to_string();
+        let month = time.format("%m").to_string();
+        // A normal export target can itself contain an unrelated library or
+        // snapshot. Check the entire path before creating even one directory.
+        outside_libraries(&root.join(&year).join(&month))?;
+        for component in [year, month] {
             dir.push(component);
             match fs::symlink_metadata(&dir) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -119,6 +125,8 @@ fn output_dir(
                 dir.display()
             );
         }
+    } else {
+        outside_libraries(root)?;
     }
     Ok(dir)
 }
@@ -190,6 +198,17 @@ impl Batch {
         source: &Path,
         target: &Path,
     ) -> Result<Outcome> {
+        self.one_checked(item, opts, source, target, || {})
+    }
+
+    fn one_checked(
+        &mut self,
+        item: &ExportItem,
+        opts: &ExportOptions,
+        source: &Path,
+        target: &Path,
+        mut checkpoint: impl FnMut(),
+    ) -> Result<Outcome> {
         let src = Path::new(&item.source_path);
         let video = item.video_path.as_deref().map(Path::new);
         ensure!(
@@ -236,7 +255,13 @@ impl Batch {
                 &plan,
                 video.is_some(),
                 opts.dry_run,
-                verify,
+                || {
+                    // A library or snapshot may have appeared while staging
+                    // a large video or rechecking an existing companion.
+                    checkpoint();
+                    verify()?;
+                    outside_libraries(&dir)
+                },
                 |index, outcome| {
                     // A later member can fail after a successful physical copy.
                     if matches!(outcome, CopyOutcome::Planned | CopyOutcome::Copied) {
@@ -354,6 +379,7 @@ fn write_export_log(
         path_key(&directory(target)?) == path_key(target),
         "目标目录已变化"
     );
+    outside_libraries(target)?;
     let mut log = tempfile::Builder::new()
         .prefix(&format!(
             "muffin-tidy-export-{}-",
@@ -482,6 +508,29 @@ mod tests {
     }
 
     #[test]
+    fn workspace_export_does_not_modify_library_or_snapshot_subtrees() {
+        for marker in [".muffin-root", "bootstrap.json"] {
+            let mut lib = Library::new();
+            let image = lib.put("image", b"picture", None);
+            let year = lib.dst.join("2024");
+            fs::create_dir(&year).unwrap();
+            fs::write(year.join(marker), b"protected").unwrap();
+            for dry_run in [true, false] {
+                lib.opts.dry_run = dry_run;
+                let summary = lib.export(std::slice::from_ref(&image));
+                assert_eq!(summary.skipped_error, 1);
+                assert_eq!(summary.copied_files, 0);
+                assert!(!year.join("02").exists());
+            }
+            let inside = year.join("Originals");
+            fs::create_dir(&inside).unwrap();
+            lib.opts.target = inside.to_str().unwrap().into();
+            lib.opts.organize_by_date = false;
+            assert!(run(&[image], &lib.opts, |_| {}).is_err());
+            assert!(fs::read_dir(inside).unwrap().next().is_none());
+        }
+    }
+    #[test]
     #[cfg(windows)]
     fn failed_target_hash_does_not_merge_a_later_pair_into_a_reserved_single() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -526,6 +575,28 @@ mod tests {
             ),
             (0, 0, 3)
         );
+    }
+
+    #[test]
+    fn destination_becoming_managed_during_staging_aborts_the_whole_pair() {
+        for at in [2, 3] {
+            let lib = Library::new();
+            let item = lib.put("live", b"photo", Some(b"movie"));
+            let marker = lib.dst.join("2024/.muffin-root");
+            let mut checks = 0;
+            let mut batch = Batch::default();
+            let result = batch.one_checked(&item, &lib.opts, &lib.src, &lib.dst, || {
+                checks += 1;
+                if checks == at {
+                    fs::write(&marker, b"managed").unwrap();
+                }
+            });
+            assert!(result.is_err());
+            assert_eq!(checks, at);
+            assert_eq!(batch.summary.copied_files, 0);
+            assert_eq!(fs::read(marker).unwrap(), b"managed");
+            assert_eq!(fs::read_dir(lib.dst.join("2024/02")).unwrap().count(), 0);
+        }
     }
 
     #[test]

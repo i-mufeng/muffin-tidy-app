@@ -102,6 +102,8 @@ impl Progress {
             req["action"].as_str(),
             Some(
                 "publish_advance"
+                    | "analyze"
+                    | "trial_report"
                     | "trial_comparison"
                     | "vision_analyze"
                     | "preference_fit"
@@ -612,7 +614,9 @@ fn dispatch(
         | "trial_comparison") => local_vision::handle(&req, name, pending, notify),
         name @ ("analyze" | "analysis_edit" | "analysis_train" | "suggestions"
         | "analysis_crop" | "vision_swap" | "vision_selection" | "trial_open"
-        | "trial_list" | "trial_choice" | "trial_report") => analysis::handle(&req, name, notify),
+        | "trial_list" | "trial_choice" | "trial_report") => {
+            analysis::handle_queued(&req, name, pending, notify)
+        }
         name if name.starts_with("protect_") => protection::handle(&req, name),
         name if name.starts_with("publish_") || name == "publications" => {
             immich::handle(&mut *state()?, &req, name, pending)

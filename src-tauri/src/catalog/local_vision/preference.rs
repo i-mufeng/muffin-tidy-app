@@ -139,8 +139,9 @@ pub(super) fn handle(
                     .is_some_and(|(path, _, _)| path == &task.path),
                 "主图已变化，请刷新图库"
             );
-            crate::vision::yield_to_preview(&|| job.live())?;
-            let frame = super::super::analysis::read_frame(&task.path, false)?;
+            job.yield_to_preview()?;
+            let frame =
+                super::super::analysis::read_frame_live(&task.path, false, || job.progress.live())?;
             job.inspect(|c| c.finish_analysis(&task, frame.as_ref()))?;
         }
         if i % 10 == 0 || i + 1 == assets.len() {

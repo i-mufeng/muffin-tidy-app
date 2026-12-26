@@ -33,6 +33,56 @@ fn bases_are_canonical_and_ambiguous_privacy_is_closed() {
 }
 
 #[test]
+fn probe_retries_transient_failures_but_missing_capabilities_remain_read_only() {
+    for failure in [Failure::Unsent, Failure::Unknown, Failure::RetryAfter(27)] {
+        assert_eq!(optional_probe(Err(failure)), Err(failure));
+    }
+    for failure in [Failure::Denied, Failure::Unsupported] {
+        assert_eq!(optional_probe(Err(failure)), Ok(Value::Null));
+    }
+    assert_eq!(optional_probe(Ok(json!([]))), Ok(json!([])));
+}
+
+#[test]
+fn frozen_plan_rechecks_only_its_album_without_relaxing_privacy() {
+    let account = id();
+    let rows = (0..12)
+        .map(|n| json!({"id":id(),"albumName":format!("Album {n}"),"albumUsers":[{"role":"owner","user":{"id":account}}],"shared":false,"hasSharedLink":false}))
+        .collect::<Vec<_>>();
+    let list = json!(rows);
+    let mut reads = 0;
+    let mut load = |key: &str| {
+        reads += 1;
+        Ok(rows.iter().find(|r| r["id"] == key).unwrap().clone())
+    };
+    let all = inspect_albums(&list, &account, None, &mut load).unwrap();
+    assert_eq!(all.len(), 12);
+    let target = Some(all[6].id.as_str());
+    let one = inspect_albums(&list, &account, target, &mut load).unwrap();
+    assert_eq!(one, all[6..7]);
+    assert_eq!(reads, 13);
+    let absent = inspect_albums(&list, &account, Some(&id()), |_| unreachable!()).unwrap();
+    assert!(absent.is_empty());
+    let shared = inspect_albums(&list, &account, target, |_| {
+        let mut updated = rows[6].clone();
+        updated["hasSharedLink"] = json!(true);
+        Ok(updated)
+    })
+    .unwrap();
+    assert!(!shared[0].private);
+    let mut ambiguous = list.clone();
+    ambiguous[11]["id"] = json!(all[6].id.to_uppercase());
+    assert_eq!(
+        inspect_albums(&ambiguous, &account, target, |_| Ok(rows[6].clone())),
+        Err(Failure::Unsupported)
+    );
+    assert_eq!(
+        inspect_albums(&list, &account, target, |_| Err(Failure::RetryAfter(45))),
+        Err(Failure::RetryAfter(45))
+    );
+}
+
+#[test]
 fn individual_and_album_links_require_well_formed_owner_evidence() {
     let (user, asset, album) = (id(), id(), id());
     let check = |links| links_private(&links, &user, &asset, std::slice::from_ref(&album));

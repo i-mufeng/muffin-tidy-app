@@ -213,12 +213,11 @@ pub fn scan_with_warnings(
         total: 0,
     });
 
-    let entries = WalkDir::new(&dir)
+    let mut entries = WalkDir::new(&dir)
         .follow_links(false)
         .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !is_hidden(e));
-    for entry in entries {
+        .into_iter();
+    while let Some(entry) = entries.next() {
         if should_cancel() {
             bail!("scan cancelled");
         }
@@ -232,8 +231,17 @@ pub fn scan_with_warnings(
                 continue;
             }
         };
-        if entry.path_is_symlink() {
-            warnings.record(format_args!("跳过链接 {}", entry.path().display()));
+        let hidden = entry.depth() != 0 && is_hidden(&entry);
+        if hidden || entry.path_is_symlink() {
+            // A refresh must not split a previously authorized Live Photo
+            // when one member or its parent is now hidden or redirected.
+            if entry.file_type().is_dir() {
+                entries.skip_current_dir();
+            }
+            unreadable.insert(entry.path().to_owned());
+            if !hidden {
+                warnings.record(format_args!("跳过链接 {}", entry.path().display()));
+            }
             continue;
         }
         if !entry.file_type().is_file() {
@@ -1143,9 +1151,11 @@ mod progress_tests {
                     .unwrap();
             }
         }
-        let files = scan(&dir.path, || false, |_| {}).unwrap();
-        assert_eq!(files.len(), 1);
-        assert!(files[0].source_path.ends_with("outside.jpg"));
+        let result = scan_with_warnings(&dir.path, || false, |_| {}).unwrap();
+        assert_eq!(result.files.len(), 1);
+        assert!(result.files[0].source_path.ends_with("outside.jpg"));
+        assert!(result.unreadable.contains(&subdir));
+        assert!(result.unreadable.contains(&dir.path.join("skip.jpg")));
         assert_eq!(scan(&subdir, || false, |_| {}).unwrap().len(), 1);
     }
 

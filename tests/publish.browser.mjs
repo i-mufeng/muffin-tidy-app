@@ -115,6 +115,7 @@ try {
           }
         }
         window.plan = plan;
+        if (window.mode === "wrongRevision") plan.items[0].decision_rev++;
         return structuredClone(plan);
       }
       if (r.action === "publish_commit") {
@@ -125,6 +126,7 @@ try {
           })),
         };
         if (window.mode === "lost") throw new Error("确认回执丢失");
+        if (window.mode === "anotherPlan") return { ...structuredClone(report), plan: { ...plan, plan_id: "unrelated" } };
         return structuredClone(report);
       }
       if (r.action === "publish_advance") {
@@ -285,6 +287,16 @@ try {
   assert.equal((await log("publish_cancel")).at(-1).item_id, undefined);
   assert.equal(await page.getByText("已撤销授权", { exact: true }).count(), 2);
   const calls = (await log("publish_advance")).length;
+  await page.evaluate(() => { window.mode = "wrongRevision"; });
+  await click("预演发布"); await idle();
+  assert.equal(await button("确认并发布").count(), 0);
+  await page.getByText(/预演与选定的原件或发布目标不一致/).waitFor();
+  await page.evaluate(() => { window.mode = "anotherPlan"; });
+  await click("预演发布"); await idle();
+  await confirm();
+  assert.equal((await log("publish_advance")).length, calls);
+  await page.getByText(/发布回执与已确认的计划不一致/).waitFor();
+  await click("整批撤销"); await idle();
   await page.evaluate(() => { window.mode = "lost"; });
   await click("预演发布"); await idle();
   await confirm();

@@ -33,11 +33,15 @@ fn now() -> i64 {
 #[derive(Default)]
 pub(super) struct Review {
     page: Option<Page>,
-    operations: HashMap<String, String>,
+    operations: HashMap<String, Operation>,
     visible: HashMap<String, Visible>,
     // Opaque set digest and label order only, never an authorization.
     paired_orders: HashMap<String, Vec<usize>>,
     preparing: bool,
+}
+struct Operation {
+    digest: String,
+    succeeded: bool,
 }
 struct Visible {
     record: Record,
@@ -115,7 +119,7 @@ fn sweep(s: &mut Session) -> Result<()> {
         if now() >= p.expires
             || !p.gate.live("")
             || p.plan.seq != s.catalog.change_seq()?
-            || p.plan.generation != s.catalog.review_status(now())?.generation
+            || p.plan.generation != s.catalog.review_generation()?
         {
             retire(s)?;
         }
@@ -142,7 +146,7 @@ fn image(reg: &Registry, req: &HttpRequest<Vec<u8>>) -> Option<Vec<u8>> {
     let p = s.review.page.as_ref()?;
     if p.expires <= now()
         || p.plan.seq != s.catalog.change_seq().ok()?
-        || p.plan.generation != s.catalog.review_status(now()).ok()?.generation
+        || p.plan.generation != s.catalog.review_generation().ok()?
     {
         return None;
     }
@@ -229,6 +233,11 @@ fn status(s: &mut Session) -> Result<Value> {
     let at = now();
     let seq = c.change_seq()?;
     let v = c.review_status(at)?;
+    // Keep filenames and local scores only for the ledger's visible window.
+    let displayed: HashSet<_> = v.requests.iter().map(|r| r.request_id.as_str()).collect();
+    s.review
+        .visible
+        .retain(|key, row| row.seq == seq && displayed.contains(key.as_str()));
     let store = Store::open(c).ok();
     let pilot = store
         .as_ref()
@@ -325,7 +334,7 @@ fn configure(req: &Value) -> Result<Value> {
     let action = field(req, "update")?;
     let revision = with_session(req, |s| {
         invalidate(s, false)?;
-        Ok(s.catalog.review_status(now())?.generation)
+        s.catalog.review_generation()
     })?;
     let secret = if action == "connect" {
         Some(vault::prompt_deepseek()?)
@@ -425,8 +434,11 @@ pub(super) fn handle(req: &Value, action: &str, gate: Option<Arc<Gate>>) -> Resu
         ensure!(op.len() <= 128, "无效操作编号");
         let body = digest(req)?;
         if let Some(last) = s.review.operations.get(op) {
-            ensure!(*last == body, "同一操作编号内容不同");
+            ensure!(last.digest == body, "同一操作编号内容不同");
             ensure!(action != "review_preview", "请重新预演");
+            // A failed or still-running IPC has no success receipt. Never
+            // report it as successful or execute a possible handoff twice.
+            ensure!(last.succeeded, "该操作尚未成功，请刷新复评状态");
             return Ok(true);
         }
         ensure!(s.review.operations.len() < 100_000, "请重新打开图库");
@@ -434,20 +446,28 @@ pub(super) fn handle(req: &Value, action: &str, gate: Option<Arc<Gate>>) -> Resu
             ensure!(!s.review.preparing, "预演正在生成");
             s.review.preparing = true;
         }
-        s.review.operations.insert(op.to_owned(), body);
+        s.review.operations.insert(
+            op.to_owned(),
+            Operation {
+                digest: body,
+                succeeded: false,
+            },
+        );
         Ok(false)
     })?;
     if repeat {
         return with_session(req, status);
     }
-    match action {
+    let result = match action {
         "review_preview" => {
-            let r = preview::create(req, gate.context("缺少复评令牌")?);
+            let r = gate
+                .context("缺少复评令牌")
+                .and_then(|gate| preview::create(req, gate));
             let _ = with_session(req, |s| {
                 s.review.preparing = false;
                 Ok(())
             });
-            r
+            return r;
         }
         "review_configure" => configure(req),
         "review_confirm" => transport::confirm(req),
@@ -499,5 +519,13 @@ pub(super) fn handle(req: &Value, action: &str, gate: Option<Arc<Gate>>) -> Resu
             }
             status(s)
         }),
-    }
+    }?;
+    with_session(req, |s| {
+        s.review
+            .operations
+            .get_mut(op)
+            .context("复评操作已失效")?
+            .succeeded = true;
+        Ok(result)
+    })
 }

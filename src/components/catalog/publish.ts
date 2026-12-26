@@ -1,4 +1,4 @@
-import type { AssetKey } from "../../lib/catalog";
+import { sameVersion, type AssetKey } from "../../lib/catalog";
 
 export interface Album { id: string; name: string; owner_id: string; private: boolean }
 export interface Binding {
@@ -96,9 +96,32 @@ export function writable(b: Binding) {
   return Boolean(p.instance_id && p.version && p.account_id && p.partners_clear && p.permissions_ok &&
     c.contract && c.supported.length && (c.isolated || c.server_restore_verified));
 }
-export function eligible(b: Binding, a: Album) {
-  return Boolean(a.id && a.private && a.owner_id === b.probe.account_id &&
-    b.probe.albums.filter(other => other.id === a.id).length === 1);
+// Index one immutable binding snapshot at a time. Any repeated ID disqualifies
+// both entries even if only one of them claims to be private.
+export function eligibleAlbums(b: Binding) {
+  const seen = new Set<string>(), eligible = new Map<string, Album>();
+  for (const album of b.probe.albums) {
+    if (seen.has(album.id)) eligible.delete(album.id);
+    else if (album.id && album.private && album.owner_id === b.probe.account_id) eligible.set(album.id, album);
+    seen.add(album.id);
+  }
+  return eligible;
+}
+export function matchesSelection(p: Preview, chosen: AssetKey[], raw: boolean) {
+  return !!p.plan_id && !!p.digest && p.items.length === chosen.length &&
+    new Set(p.items.map(i => i.item_id)).size === p.items.length &&
+    p.items.every((item, n) => item.item_id && sameVersion(item, chosen[n]) &&
+      (item.blocked || raw === (item.kind === "raw")));
+}
+// A stale acknowledgement must never advance a different authorized batch.
+export function matchesPlan(r: Report, expected: Preview) {
+  if (!r.confirmed || r.plan.plan_id !== expected.plan_id || r.plan.digest !== expected.digest ||
+      r.plan.binding_rev !== expected.binding_rev || r.plan.album.id !== expected.album.id ||
+      r.items.length !== expected.items.length || r.plan.items.length !== expected.items.length) return false;
+  const remaining = new Map(expected.items.map(c => [c.item_id, c.asset_id]));
+  return remaining.size === expected.items.length && r.plan.items.every((c, i) =>
+    c.item_id === expected.items[i].item_id && sameVersion(c, expected.items[i])) &&
+    r.items.every(i => i.item_id && remaining.get(i.item_id) === i.asset_id && remaining.delete(i.item_id));
 }
 export function canCancel(i: Status) {
   return !i.revoked && i.state !== "verified" && i.state !== "blocked";

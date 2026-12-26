@@ -397,7 +397,17 @@ function analyze() {
 }
 function edit(action: string, assets = [...chosen.value.values()], choice?: string | null, elapsed?: number) {
   return lib.run("更新本地分析", async () => {
-    const seq = await apply(action, assets, choice, elapsed);
+    const write = apply(action, assets, choice, elapsed);
+    // The database can invalidate the cache before disk cleanup or the IPC
+    // response fails. Drop the old grades and cancel any in-flight shortlist.
+    if (action === "clear") {
+      result.value = undefined;
+      chosen.value.clear();
+      compact.value.clear();
+      swaps.value.clear();
+      clearing.value = false;
+    }
+    const seq = await write;
     if (pair.value) closeCompare();
     clearing.value = false;
     chosen.value.clear();

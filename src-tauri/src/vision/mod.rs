@@ -20,35 +20,38 @@ use std::{
 };
 
 pub(crate) fn yield_to_preview(live: &impl Fn() -> bool) -> Result<()> {
-    loop {
-        ensure!(live(), "后台分析已停止");
-        if *crate::IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(4));
-    }
+    wait_for_preview(live, false)
 }
 
-static LAST_PREVIEW: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-pub(crate) fn preview_finished() {
-    *LAST_PREVIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-}
-
-// Reserve the gap between rapidly requested previews. During sustained
-// browsing allow each bounded producer/consumer at most one step per 180 ms.
 pub(crate) fn throttle_model(live: &impl Fn() -> bool) -> Result<()> {
+    wait_for_preview(live, true)
+}
+
+// Check the queue and the last completed preview in one critical section.
+// During sustained browsing keep a gap for UI work, but let the producer
+// and the inference worker make progress between requests.
+fn wait_for_preview(live: &impl Fn() -> bool, model: bool) -> Result<()> {
     use std::time::{Duration, Instant};
     let since = Instant::now();
     loop {
-        yield_to_preview(live)?;
-        let last = *LAST_PREVIEW.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_millis(90))
-            || since.elapsed() >= Duration::from_millis(180)
-        {
+        ensure!(live(), "后台分析已停止");
+        // A continuously full preview queue must not prevent a producer
+        // from ever joining the fair two-slot decoder queue. This does
+        // not bypass the permit or its memory limit.
+        if since.elapsed() >= Duration::from_secs(1) {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(8));
+        let jobs = crate::IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let quiet = !model
+            || since.elapsed() >= Duration::from_millis(320)
+            || jobs
+                .last_preview
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(90));
+        if !jobs.preview_pending() && quiet {
+            return Ok(());
+        }
+        drop(jobs);
+        std::thread::sleep(Duration::from_millis(4));
     }
 }
 

@@ -427,7 +427,7 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
         let mut keys = vec![];
         for (i, item) in group.items.iter_mut().enumerate() {
             ensure!(live(), "复评已撤销");
-            let _permit = ImagePermit::background();
+            let _permit = ImagePermit::background_while(live).context("复评已撤销")?;
             let pictures = item
                 .pictures(i, &group.selected.frames, &live)
                 .map_err(|e| {
@@ -582,7 +582,7 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                 && s.review.page.is_none()
                 && c.change_seq()? == seq
                 && (
-                    c.review_status(at)?.generation,
+                    c.review_generation()?,
                     c.analysis_generation()?,
                     s.vision.revision().to_owned()
                 ) == snapshot,

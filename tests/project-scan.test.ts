@@ -190,6 +190,30 @@ describe("asynchronous directory scanning", () => {
     expect(store.files).toHaveLength(1);
   });
 
+  test("small queued batches keep scan order and cannot publish a truncated refresh", async () => {
+    const store = useProjectStore();
+    await openReady(store);
+    store.toggleMark(1);
+    const refresh = store.refreshDirectory();
+    const scan = lastCall("scan_directory");
+    for (let i = 1; i <= 33; i++) {
+      scan.args.onFiles.onmessage({ files: [media(i)], total: 33, done: i === 33 });
+    }
+    scan.resolve(undefined);
+    expect(await refresh).toBe(true);
+    expect(store.files.map(f => f.order)).toEqual(Array.from({ length: 33 }, (_, i) => i));
+    expect(store.markedFiles[0].id).toBe("2");
+    const truncated = store.refreshDirectory();
+    const next = lastCall("scan_directory");
+    next.args.onFiles.onmessage({ files: [media(1)], total: 3, done: false });
+    next.args.onFiles.onmessage({ files: [media(2)], total: 3, done: true });
+    next.resolve(90);
+    await expect(truncated).rejects.toThrow("扫描结果不完整");
+    expect(calls.some(c => c.command === "commit_scan")).toBe(false);
+    expect(store.files).toHaveLength(33);
+    expect(store.markedFiles[0].id).toBe("2");
+  });
+
   test("failed partial transfer ignores already queued and late batches", async () => {
     const store = useProjectStore();
     const opened = store.openDirectory("/photos");

@@ -100,7 +100,10 @@ try {
             state.cleanup_pending=true;
           }
           if (r.update==="cleanup") state.cleanup_pending=false;
-          if (r.update==="clear") state.jobs=[];
+          if (r.update==="clear") {
+            state.jobs=[];
+            if (window.lostClear) throw new Error("模拟清理回执丢失");
+          }
           return status();
         case "review_preview": {
           if (r.seq!==seq || r.groups.length>8 || !r.operation_id || r.query.filter!=="all") throw new Error("范围不符");
@@ -131,6 +134,8 @@ try {
           plan={ plan_id:crypto.randomUUID(), digest:crypto.randomUUID(), expires_at:now+(window.expiring?2:599),
             model:state.model,groups:planned,calls,reserve_micro:planned.reduce((n,g)=>n+g.reserve_micro,0) };
           const current=structuredClone(plan);
+          if (window.inconsistentTotal) current.reserve_micro = 0;
+          if (window.duplicateRequest) current.groups[1].request_id = current.groups[0].request_id;
           if(window.delayPreview) await new Promise(resolve=>{window.finishPreview=resolve;});
           return current;
         }
@@ -300,6 +305,18 @@ try {
   await click("上一批");
   await page.getByLabel("第 2 组处理方式").selectOption("local_only");
   await page.getByLabel("强制刷新").first().check();
+  const priorConfirmations = (await calls("review_confirm")).length;
+  for (const issue of ["inconsistentTotal", "duplicateRequest"]) {
+    await set({ [issue]: true });
+    const before = (await calls("review_end")).length;
+    await click("预演本批 8 组");
+    await page.waitForFunction(n => window.calls.filter(r => r.action === "review_end").length > n ||
+      document.querySelector('[aria-label="确认复评"]'), before);
+    assert.equal(await draft.count(), 0, issue);
+    assert.equal((await calls("review_end")).length, before + 1);
+    assert.equal((await calls("review_confirm")).length, priorConfirmations);
+    await set({ [issue]: false });
+  }
   await click("预演本批 8 组");
   await draft.getByText(/可能重复计费/).waitFor();
   assert.equal(await draft.locator("figure").count(),32);
@@ -478,6 +495,13 @@ try {
   await click("设置与限额");
   await click("更换凭据");await click("断开并删除凭据…");await click("确认断开");
   await click("重试清理凭据");
+  await set({lostClear:true});
+  await click("清除复评缓存…");await click("确认清除缓存");
+  await page.getByText(/模拟清理回执丢失/).waitFor();
+  assert.equal(await history.count(),0);
+  await set({lostClear:false});
+  await click("重新读取复评状态");
+  await page.getByText(/尚无复评记录/).waitFor();
   await click("清除复评缓存…");await click("确认清除缓存");
   await set({delayPreview:true});
   await click("预演本批 8 组");await page.waitForFunction(()=>window.finishPreview);

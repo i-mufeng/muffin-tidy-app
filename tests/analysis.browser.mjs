@@ -154,7 +154,10 @@ try {
         else if (action === "rollback" || action === "clear") {
           stats.active = stats.eligible = false;
           stats.candidate_id = null;
-          if (action === "clear") analyzed = false;
+          if (action === "clear") {
+            analyzed = false;
+            if (window.failPurge) throw new Error("已使旧缓存失效，磁盘清理未完成");
+          }
         } else if (action === "activate") {
           if (choice !== stats.candidate_id || !stats.eligible) throw new Error("未评估");
           stats.active = true;
@@ -312,10 +315,19 @@ try {
   await run("启用个性化排序");await run("确认切换排序");
   await page.getByText(/已启用个性化排序/).waitFor();
   await run("回滚全部模型");
+  await page.evaluate(() => { window.failPurge = true; });
+  await click("清除分析缓存…"); await run("确认清除");
+  await page.getByText(/磁盘清理未完成/).waitFor();
+  assert.equal(await marked.count(), 0);
+  assert.equal(await btn("准备 DeepSeek 复评").count(), 0);
+  await run("刷新建议");
+  await page.getByText(/0 项有建议分/).waitFor();
+  await page.evaluate(() => { window.failPurge = false; });
+  await page.locator("#catalog-analysis summary").click();
   await click("清除分析缓存…"); await run("确认清除");
   await page.getByText(/0 项有建议分/).waitFor();
   await run("浏览照片");
-  assert.deepEqual((await log("analysis_edit")).slice(-3).map(r => r.edit.action), ["activate", "rollback", "clear"]);
+  assert.deepEqual((await log("analysis_edit")).slice(-4).map(r => r.edit.action), ["activate", "rollback", "clear", "clear"]);
   assert.equal((await log("decide")).length, 0);
   assert.equal((await log("publish_plan")).length, 0);
   assert.deepEqual(outbound, []);

@@ -55,8 +55,8 @@
           <label>本人私有相册
             <select v-model="albumId" aria-label="目标相册" :disabled="lib.busy || rotating || !writable(target)">
               <option value="">请选择相册并核对 ID</option>
-              <option v-for="(a,n) of target.probe.albums" :key="n" :value="a.id" :disabled="!eligible(target,a)">
-                {{ a.name }} · {{ a.id }}{{ eligible(target,a) ? "" : "（未通过）" }}
+              <option v-for="(a,n) of target.probe.albums" :key="n" :value="a.id" :disabled="!albums?.has(a.id)">
+                {{ a.name }} · {{ a.id }}{{ albums?.has(a.id) ? "" : "（未通过）" }}
               </option>
             </select>
           </label>
@@ -191,7 +191,7 @@ import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import { useCatalogStore } from "../../stores/catalog";
 import { cancelCatalog, keyOf, roleNames, sizeText, type AssetKey } from "../../lib/catalog";
 import {
-  blockedReason, canCancel, dynamicFormats, eligible, historyRows, isDynamic, kinds,
+  blockedReason, canCancel, dynamicFormats, eligibleAlbums, historyRows, isDynamic, kinds, matchesPlan, matchesSelection,
   ready, time, writable, type Binding, type Preview, type Report,
 } from "./publish";
 
@@ -203,7 +203,10 @@ const plan = shallowRef<Preview>();
 const revision = ref(""), albumId = ref(""), url = ref("");
 const accepted = ref(false), raw = ref(false), rotating = ref(false);
 const scope = ref(lib.checked.size ? "checked" : "page");
-const target = computed(() => bindings.value.find(b => b.binding_rev === revision.value));
+const byRevision = computed(() => new Map(bindings.value.map(binding =>
+  [binding.binding_rev, { binding, albums: eligibleAlbums(binding) }] as const)));
+const target = computed(() => byRevision.value.get(revision.value)?.binding);
+const albums = computed(() => byRevision.value.get(revision.value)?.albums);
 const missingFormats = computed(() => dynamicFormats.some(f => !target.value?.probe.compatibility.supported.includes(f.kind)));
 const validUrl = computed(() => /^https:\/\/[^/?#@\\%\s]+(?:\/[^?#@\\%\s]*)?$/i.test(url.value));
 const selected = computed(() => lib.page?.items.filter(a => a.decision === "select") || []);
@@ -226,14 +229,15 @@ const now = ref(clock());
 const timer = window.setInterval(() => { now.value = clock(); }, 1000);
 onUnmounted(() => window.clearInterval(timer));
 const expired = computed(() => !plan.value || plan.value.expires_at <= now.value);
-const mayPlan = computed(() => target.value && !rotating.value && writable(target.value) &&
-  target.value.probe.albums.some(a => a.id === albumId.value && eligible(target.value!, a)));
+const mayPlan = computed(() => target.value && !rotating.value && writable(target.value) && albums.value?.has(albumId.value));
 function bound(p: Preview) {
-  const b = bindings.value.find(t => t.binding_rev === p.binding_rev);
+  const entry = byRevision.value.get(p.binding_rev);
+  if (!entry) return false;
+  const b = entry.binding;
   return p.library_id === lib.session?.library_id && p.epoch === lib.session?.epoch &&
-    b && writable(b) && b.endpoint.destination_id === p.destination_id && b.endpoint.api_base === p.api_base &&
-    p.account_id === b.probe.account_id && eligible(b, p.album) &&
-    b.probe.albums.some(a => a.id === p.album.id && a.name === p.album.name && eligible(b, a));
+    writable(b) && b.endpoint.destination_id === p.destination_id && b.endpoint.api_base === p.api_base &&
+    p.account_id === b.probe.account_id && p.album.private && p.album.owner_id === p.account_id &&
+    entry.albums.get(p.album.id)?.name === p.album.name;
 }
 const confirmable = computed(() => {
   const p = plan.value;
@@ -281,10 +285,13 @@ function preview(items: AssetKey[]) {
   const chosen = items.map(keyOf);
   return lib.run("预演发布", async () => {
     reset();
-    plan.value = await lib.call<Preview>("publish_plan", {
+    const draft = await lib.call<Preview>("publish_plan", {
       operation_id: crypto.randomUUID(), binding_rev: revision.value, album_id: albumId.value,
       selected: chosen, raw: raw.value,
     });
+    if (!bound(draft) || draft.binding_rev !== revision.value || draft.album.id !== albumId.value ||
+        !matchesSelection(draft, chosen, raw.value)) throw new Error("预演与选定的原件或发布目标不一致，请刷新并重新预演。");
+    plan.value = draft;
     await refreshLibrary();
   });
 }
@@ -344,7 +351,9 @@ async function advance(report: Report) {
     // deadline, resume on mount or advance unrelated plans.
     for (let n = 0; n < 10 * report.items.length && !stopping.value && bound(r.plan) && ready(r, clock()); n++) {
       operation = crypto.randomUUID();
-      r = record(await lib.call<Report>("publish_advance", { operation_id: operation, plan_id }));
+      const next = await lib.call<Report>("publish_advance", { operation_id: operation, plan_id });
+      if (!matchesPlan(next, report.plan)) throw new Error("发布回执与已确认的计划不一致，请核对发布记录。");
+      r = record(next);
       operation = "";
     }
   } finally {
@@ -368,12 +377,14 @@ function resume(r: Report) {
 }
 function commit() {
   if (!plan.value || !confirmable.value) return;
-  const { plan_id, digest } = plan.value;
+  const frozen = plan.value;
+  const { plan_id, digest } = frozen;
   return lib.run("确认并发布", async () => {
     reset();
     let report: Report;
     try {
       report = await lib.call<Report>("publish_commit", { operation_id: crypto.randomUUID(), plan_id, digest });
+      if (!matchesPlan(report, frozen)) throw new Error("发布回执与已确认的计划不一致，请核对发布记录。");
     } catch (reason) {
       // Losing a reply does not prove that the confirmation failed. Recover
       // the local status without starting any potentially authorized request.

@@ -94,6 +94,40 @@ fn parse_album(v: &Value, account: &str) -> Reply<Album> {
     })
 }
 
+// Missing capabilities can still be displayed as a read-only binding. A
+// transient failure must reach the runner so it suspends instead of revoking.
+fn optional_probe(reply: Reply<Value>) -> Reply<Value> {
+    match reply {
+        Err(Failure::Denied | Failure::Unsupported) => Ok(Value::Null),
+        other => other,
+    }
+}
+
+fn inspect_albums(
+    rows: &Value,
+    account: &str,
+    target: Option<&str>,
+    mut detail: impl FnMut(&str) -> Reply<Value>,
+) -> Reply<Vec<Album>> {
+    let mut albums = Vec::new();
+    let mut seen = HashSet::new();
+    for item in array(rows)? {
+        let key = valid_id(required(item, "id")?)?;
+        if !seen.insert(key.to_ascii_lowercase()) {
+            return Err(Failure::Unsupported);
+        }
+        if target.is_some_and(|id| id != key) {
+            continue;
+        }
+        let mut album = parse_album(item, account)?;
+        if album.private {
+            album.private = parse_album(&detail(key)?, account)? == album;
+        }
+        albums.push(album);
+    }
+    Ok(albums)
+}
+
 fn send(request: RequestBuilder) -> Reply<Value> {
     let response = request.send().map_err(|e| {
         if e.is_connect() {
@@ -114,6 +148,7 @@ fn send(request: RequestBuilder) -> Reply<Value> {
                     .clamp(1, 86400),
             ))
         }
+        408 => return Err(Failure::Unknown),
         400..=499 => return Err(Failure::Denied),
         _ => return Err(Failure::Unknown),
     }
@@ -135,6 +170,8 @@ struct Immich {
     isolated: bool,
     writable: bool,
     account: String,
+    // Only a frozen plan can narrow the probe. Binding lists every album.
+    target_album: Option<String>,
 }
 
 impl Immich {
@@ -165,6 +202,7 @@ impl Immich {
             isolated: false,
             writable: false,
             account: String::new(),
+            target_album: None,
         })
     }
     fn get(&self, route: &str) -> Reply<Value> {
@@ -300,14 +338,14 @@ impl Transport for Immich {
         let me = self.get("/users/me")?;
         let account_id = valid_id(required(&me, "id")?)?.to_owned();
         self.account = account_id.clone();
-        let api = self.get("/api-keys/me").unwrap_or(Value::Null);
+        let api = optional_probe(self.get("/api-keys/me"))?;
         let permissions_ok = me["status"] == "active"
             && api["permissions"].as_array().is_some_and(|p| {
                 REQUIRED.iter().all(|s| p.iter().any(|v| v == s))
                     && p.iter()
                         .all(|x| x.as_str().is_some_and(|s| REQUIRED.contains(&s)))
             });
-        let history = self.get("/server/version-history").unwrap_or(Value::Null);
+        let history = optional_probe(self.get("/server/version-history"))?;
         let instance_id = match (
             history.as_array().filter(|x| !x.is_empty()),
             api["id"].as_str(),
@@ -330,23 +368,13 @@ impl Transport for Immich {
             }
             _ => String::new(),
         };
-        let partners_clear = self
-            .get("/partners?direction=shared-by")
-            .is_ok_and(|v| v.as_array().is_some_and(Vec::is_empty));
+        let partners_clear = optional_probe(self.get("/partners?direction=shared-by"))?
+            .as_array()
+            .is_some_and(Vec::is_empty);
         let rows = self.get("/albums")?;
-        let mut albums = Vec::new();
-        let mut seen = HashSet::new();
-        for item in array(&rows)? {
-            let mut album = parse_album(item, &account_id)?;
-            if !seen.insert(album.id.clone()) {
-                return Err(Failure::Unsupported);
-            }
-            if album.private {
-                let detail = self.get(&format!("/albums/{}", album.id))?;
-                album.private = parse_album(&detail, &account_id)? == album;
-            }
-            albums.push(album);
-        }
+        let albums = inspect_albums(&rows, &account_id, self.target_album.as_deref(), |id| {
+            self.get(&format!("/albums/{id}"))
+        })?;
         let compatibility = if version == "4.0.0"
             && v.get("prerelease") == Some(&Value::Null)
             && v["featureLevel"] == 5
@@ -590,6 +618,7 @@ pub(super) fn handle(
                 &endpoint.credential_rev,
             )?;
             let mut client = Immich::new(endpoint, &login.password)?;
+            client.target_album = Some(job.plan.album.id);
             to_value(
                 cat.advance_publication_scoped(key, &mut client, || control.0.get().cloned())?,
             )?

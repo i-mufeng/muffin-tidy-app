@@ -46,10 +46,24 @@ fn descriptor(img: &image::GrayImage, hardware: bool) -> Option<Vec<f32>> {
     None
 }
 
+#[cfg(test)]
 pub(super) fn read_frame(path: &Path, hardware: bool) -> Result<Option<Frame>> {
-    let _permit = ImagePermit::acquire();
-    let Ok(src) = thumb::decode_original(path, 512) else {
-        return Ok(None);
+    read_frame_live(path, hardware, || true)
+}
+
+pub(super) fn read_frame_live(
+    path: &Path,
+    hardware: bool,
+    live: impl Fn() -> bool,
+) -> Result<Option<Frame>> {
+    // Hand the decoder to interactive requests first, including rule-only
+    // CPU and D3D11 analysis that does not run through the semantic worker.
+    crate::vision::yield_to_preview(&live)?;
+    let _permit = ImagePermit::background_while(live).context("分析已停止")?;
+    let src = match thumb::decode_original(path, 512) {
+        Ok(src) => src,
+        Err(e) if e.is::<rayon::ThreadPoolBuildError>() => return Err(e),
+        Err(_) => return Ok(None),
     };
     let img = if src.width().max(src.height()) > 512 {
         src.thumbnail(512, 512)
@@ -302,7 +316,20 @@ fn update<T>(req: &Value, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T
     f(&mut registry.current.as_mut().context("图库已关闭")?.catalog)
 }
 
+// Direct tests bypass Tauri's registration step.
+#[cfg(test)]
 pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Value> {
+    handle_queued(req, action, Progress::pending_publish(req)?, emit)
+}
+
+pub(super) fn handle_queued(
+    req: &Value,
+    action: &str,
+    pending: Option<Progress>,
+    emit: impl Fn(u64),
+) -> Result<Value> {
+    let ready = || pending.as_ref().is_none_or(Progress::live);
+    ensure!(ready(), "任务在排队时已停止");
     let op = || field(req, "operation_id");
     if action == "analysis_crop" {
         if req["motion"] == true {
@@ -311,6 +338,7 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
         return crop(req);
     }
     state()?.session(req)?;
+    ensure!(ready(), "任务在排队时已停止");
     match action {
         "trial_open" => {
             return update(req, |cat| {
@@ -325,9 +353,11 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
         "trial_list" => return update(req, |cat| Ok(to_value(cat.trial_list()?)?)),
         "trial_choice" => return choose(req),
         "trial_report" => {
+            let control = pending.context("缺少报告任务令牌")?;
             let trial_id = field(req, "trial_id")?;
             let profile = Profile::default();
             let trial = update(req, |cat| {
+                ensure!(control.live(), "已停止，尚未生成报告");
                 cat.trial_list()?
                     .into_iter()
                     .find(|t| t.trial_id == trial_id)
@@ -340,7 +370,6 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
                 "仅支持已封存的开发集"
             );
             if trial.state == "sealed" {
-                let control = Progress::begin(field(req, "session")?, op()?)?;
                 // Freeze the same CPU baseline even when interactive analysis used D3D.
                 for (i, r) in trial.groups.iter().flat_map(|g| &g.members).enumerate() {
                     ensure!(control.live(), "已停止，尚未生成报告");
@@ -358,7 +387,7 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
                             &profile,
                         )
                     })? {
-                        let frame = read_frame(&task.path, false)?;
+                        let frame = read_frame_live(&task.path, false, || control.live())?;
                         ensure!(control.live(), "已停止，尚未生成报告");
                         update(req, |cat| cat.finish_analysis(&task, frame.as_ref()))?;
                     }
@@ -369,6 +398,7 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
                 ensure!(control.live(), "已停止，尚未生成报告");
             }
             return update(req, |cat| {
+                ensure!(control.live(), "已停止，尚未生成报告");
                 Ok(to_value(cat.trial_report(trial_id, &profile)?)?)
             });
         }
@@ -429,8 +459,9 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
         });
     }
     if action == "analyze" {
-        let control = Progress::begin(field(req, "session")?, op()?)?;
+        let control = pending.context("缺少分析任务令牌")?;
         let rows = update(req, |cat| {
+            ensure!(control.live(), "任务在排队时已停止");
             Ok(cat
                 .matching(&query)?
                 .into_iter()
@@ -445,8 +476,10 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
         let mut count = 0;
         while count < rows.len() && control.live() {
             if let Some(task) = update(req, |cat| cat.analysis_task(&rows[count], &profile))? {
-                let frame = match read_frame(&task.path, name == "gpu") {
+                let frame = match read_frame_live(&task.path, name == "gpu", || control.live()) {
                     Ok(f) => f,
+                    Err(_) if !control.live() => break,
+                    Err(e) if e.is::<rayon::ThreadPoolBuildError>() => return Err(e),
                     Err(_) if name == "gpu" => {
                         // Reprocess the same query in a separate cache namespace on device loss.
                         name = "cpu_fallback";
@@ -490,6 +523,24 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
     data["backend"] = json!(name);
     data["model_id"] = json!(profile.model_id);
     Ok(data)
+}
+
+#[test]
+fn queued_analysis_cancellation_survives_worker_dispatch() -> Result<()> {
+    for action in ["analyze", "trial_report"] {
+        let session = id();
+        let op = id();
+        let request = json!({"action":action, "session":session, "operation_id":op});
+        let pending = Progress::pending_publish(&request)?;
+        assert!(Progress::pending_publish(&request).is_err());
+        catalog_cancel(session.clone(), op.clone(), None).map_err(anyhow::Error::msg)?;
+        // The token must stop dispatch before it even needs an open catalog.
+        let error = handle_queued(&request, action, pending, |_| panic!("unexpected progress"))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "任务在排队时已停止");
+        assert!(catalog_cancel(session, op, None).is_err());
+    }
+    Ok(())
 }
 
 #[test]

@@ -15,10 +15,10 @@ try {
   await page.evaluate(async () => {
     const { mockIPC, mockConvertFileSrc } = await import("/node_modules/@tauri-apps/api/mocks.js");
     mockConvertFileSrc("linux");
-    const assets = Array.from({ length: 13 }, (_, i) => ({
+    const assets = Array.from({ length: 22 }, (_, i) => ({
       asset_id: "a" + i, asset_rev: 1, decision_rev: 2, decision: "keep", state: "complete",
       favorite: true, rating: 4, capture_time: "", evidence: "来源记录",
-      members: [{ name: "sample" + i + ".jpg", bytes: 1234, role: i < 4 ? "photo" : "embedded", ordinal: 0, owner_ext: "", file_id: "f" + i }],
+      members: [{ name: "sample" + i + ".jpg", bytes: 1234, role: i < 4 || i >= 13 ? "photo" : "embedded", ordinal: 0, owner_ext: "", file_id: "f" + i }],
     }));
     const image = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>');
     let seq = 9, nonce = 0, trial, frozen;
@@ -219,6 +219,25 @@ try {
   assert.deepEqual(motionChoice.required,["a12"]);
   await panel.getByText("动态偏好已单独封存，不参与封面训练或评分。").waitFor();
   assert.equal(await btn("计算并冻结报告").count(),0);
+  // A long group of covers also has a bounded working set. Loading eight
+  // out of nine must not authorize a vote or "none" for the complete group.
+  await run("浏览照片");
+  for (let i=13; i<22; i++) await page.getByLabel("勾选 sample" + i + ".jpg").check();
+  await run("全组盲评"); await run("把跨页勾选的 9 项移入新组");
+  const staticCrops = async () => (await log("analysis_crop")).filter(r => !r.motion).length;
+  const countBefore = await staticCrops();
+  await run("冻结范围并开始");
+  await firstPage.waitFor();
+  assert.equal(await staticCrops() - countBefore, 8);
+  assert.equal(await panel.locator(".frame img").count(), 8);
+  assert.ok(await panel.getByRole("radio").first().isDisabled());
+  assert.ok(await btn("无合格项").isDisabled());
+  await run("下页画面");
+  await panel.getByText("第 2 / 2 页 · 已查看 2 页").waitFor();
+  assert.equal(await panel.locator(".frame img").count(), 1);
+  await panel.getByRole("radio", { name: "照片 9 · 首选" }).check();
+  await run("提交首选");
+  assert.equal((await log("trial_choice")).at(-1).choice.first,"a13");
   for (const name of ["analysis_edit","analyze","suggestions","vision_analyze","decide","publish_plan"]) {
     assert.equal((await log(name)).length, 0);
   }

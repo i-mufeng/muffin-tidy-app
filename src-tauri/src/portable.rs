@@ -312,6 +312,15 @@ pub(super) fn with_device_fixture(
 }
 
 #[cfg(any(windows, test))]
+fn poll_delay(scan: std::time::Duration) -> std::time::Duration {
+    use std::time::Duration;
+    // The progress counter walks the whole import tree. Avoid repeatedly
+    // competing with the copy itself on large imports or slow temp drives.
+    scan.saturating_mul(4)
+        .clamp(Duration::from_millis(200), Duration::from_secs(2))
+}
+
+#[cfg(any(windows, test))]
 fn dir_stat(dir: &std::path::Path, cancelled: impl Fn() -> bool) -> anyhow::Result<(usize, u64)> {
     // 进度采样时，正在写入的合法媒体也可能仍是空文件。
     inspect_import(dir, cancelled, false)
@@ -412,7 +421,7 @@ mod imp {
     use anyhow::{anyhow, Result};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     use tauri::ipc::Channel;
     use windows::core::{implement, Ref, HRESULT, HSTRING, PCWSTR};
     use windows::Win32::Foundation::E_ABORT;
@@ -747,6 +756,13 @@ mod imp {
                 let is_filesystem = (attrs & SFGAO_FILESYSTEM).0 != 0;
                 let is_folder = (attrs & SFGAO_FOLDER).0 != 0;
                 // 顶层只保留便携设备：非文件系统的可展开项（过滤掉本地磁盘/库）
+                // A selected device folder must not appear complete when it
+                // contains an item Shell cannot represent as a device stream.
+                // Returning an error lets the catalog record the folder gap.
+                anyhow::ensure!(
+                    !exact || devices_only || !is_filesystem,
+                    "设备目录包含本地文件系统条目"
+                );
                 if is_filesystem || (devices_only && !is_folder) {
                     continue;
                 }
@@ -841,21 +857,21 @@ mod imp {
             let ch = ch.clone();
             let dir = temp_dir.clone();
             std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let Ok((n, b)) = super::dir_stat(&dir, || stop.load(Ordering::Relaxed)) else {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(200));
-                        continue;
-                    };
-                    let _ = ch.send(ImportProgress {
-                        phase: "copying".into(),
-                        done_files: n,
-                        total_files,
-                        done_bytes: b,
-                    });
-                    std::thread::sleep(Duration::from_millis(200));
+                while !stop.load(Ordering::Acquire) && !is_cancelled() {
+                    let tick = Instant::now();
+                    let result = super::dir_stat(&dir, || stop.load(Ordering::Acquire));
+                    if stop.load(Ordering::Acquire) || is_cancelled() {
+                        break;
+                    }
+                    if let Ok((n, b)) = result {
+                        let _ = ch.send(ImportProgress {
+                            phase: "copying".into(),
+                            done_files: n,
+                            total_files,
+                            done_bytes: b,
+                        });
+                    }
+                    std::thread::park_timeout(super::poll_delay(tick.elapsed()));
                 }
             })
         };
@@ -906,7 +922,8 @@ mod imp {
         });
 
         // 5) 停止监控（无论成败），再处理复制结果
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
+        monitor.thread().unpark();
         let _ = monitor.join();
         let Some((final_n, final_b)) = session.finish_copy(copy_res, total_files, is_cancelled)?
         else {
@@ -936,6 +953,16 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_imports_back_off_progress_walks_without_unbounded_delays() {
+        use std::time::Duration;
+        for (scan_ms, expected_ms) in [(0, 200), (200, 800), (5_000, 2_000)] {
+            assert_eq!(
+                poll_delay(Duration::from_millis(scan_ms)),
+                Duration::from_millis(expected_ms)
+            );
+        }
+    }
     #[test]
     fn pidl_rejects_truncated_or_malformed_nodes() {
         for bytes in [

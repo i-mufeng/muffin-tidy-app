@@ -86,6 +86,11 @@ export function useReviewSession(source: ReviewSource) {
     } catch (reason) {
       if (!current()) return;
       error.value = reason instanceof Error ? reason.message : String(reason);
+      // A credential or cache change can commit before its acknowledgement
+      // fails. Require a fresh projection before showing labels or authorizing.
+      if (!active.value && (action === "review_configure" || action === "review_exclude")) {
+        status.value = undefined;
+      }
       if (action === "review_confirm" || action === "review_advance") {
         resetPage();
         await refreshAfterStop();

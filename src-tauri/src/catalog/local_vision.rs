@@ -186,8 +186,9 @@ impl Job<'_> {
                 )
             })?;
             if let Some(task) = task {
-                crate::vision::yield_to_preview(&|| self.live())?;
-                let frame = super::analysis::read_frame(&task.path, false)?;
+                self.yield_to_preview()?;
+                let frame =
+                    super::analysis::read_frame_live(&task.path, false, || self.progress.live())?;
                 self.inspect(|c| c.finish_analysis(&task, frame.as_ref()))?;
             }
         }
@@ -226,6 +227,16 @@ impl Job<'_> {
     fn live(&self) -> bool {
         self.inspect(|_| Ok(())).is_ok()
     }
+    // Poll only the cancellation token during a wait. Check the session,
+    // catalog and model fences once at the work boundary, outside the queue.
+    fn yield_to_preview(&self) -> Result<()> {
+        crate::vision::yield_to_preview(&|| self.progress.live())?;
+        self.inspect(|_| Ok(()))
+    }
+    fn throttle_model(&self) -> Result<()> {
+        crate::vision::throttle_model(&|| self.progress.live())?;
+        self.inspect(|_| Ok(()))
+    }
 }
 struct Source {
     file: String,
@@ -250,7 +261,7 @@ impl Source {
             );
             Ok((c.file_path(&file)?, c.file_digest(&file)?))
         })?;
-        crate::vision::yield_to_preview(&|| job.live())?;
+        job.yield_to_preview()?;
         let original = Original::open_live(&path, &sha, &|| job.live())?;
         Ok(Self {
             file,
@@ -271,7 +282,7 @@ struct Work<'a> {
 
 impl Work<'_> {
     fn batch(&mut self, src: &mut [Source], features: &mut Features) -> Result<()> {
-        crate::vision::yield_to_preview(&|| self.job.live())?;
+        self.job.yield_to_preview()?;
         let lane = self.engine.lane.context(DeviceFailure)?;
         let keys = src
             .iter()
@@ -318,8 +329,9 @@ impl Work<'_> {
             }
             ensure!(self.job.live(), "任务已停止");
             let decoded = {
-                crate::vision::throttle_model(&|| self.job.live())?;
-                let _permit = ImagePermit::background();
+                self.job.throttle_model()?;
+                let _permit = ImagePermit::background_while(|| self.job.progress.live())
+                    .context("任务已停止")?;
                 ensure!(self.job.live(), "任务已停止");
                 s.original.tensor()
             };
@@ -347,7 +359,7 @@ impl Work<'_> {
         if tensors.is_empty() {
             return Ok(());
         }
-        crate::vision::throttle_model(&|| self.job.live())?;
+        self.job.throttle_model()?;
         let result = self.engine.predict(tensors, &|| self.job.live())?;
         ensure!(result.len() == needs.len(), "推理输出数目不符");
         let rows = needs
@@ -355,7 +367,7 @@ impl Work<'_> {
             .zip(result)
             .map(|(&i, v)| (keys[i].clone(), Some(v)))
             .collect::<Vec<_>>();
-        crate::vision::yield_to_preview(&|| self.job.live())?;
+        self.job.yield_to_preview()?;
         self.cache.write(&rows, || self.job.live())?;
         for (i, (key, v)) in needs.into_iter().zip(rows) {
             let s = &src[i];

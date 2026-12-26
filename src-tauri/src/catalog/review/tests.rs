@@ -96,8 +96,13 @@ fn synthetic_pilot_real_derivatives_and_replays() -> Result<()> {
         )
     };
     let advance = |p: &Value| json!({"plan_id":p["plan_id"],"request_id":p["groups"][0]["request_id"],"version":1,"operation_id":id()});
+    // Even a malformed queued preview must release the preparing guard.
+    let missing_gate = json!({"action":"review_preview","session":session,"operation_id":id()});
+    assert!(handle(&missing_gate, "review_preview", None).is_err());
     let draft = preview(None, false)?;
-    assert!(confirm(&draft).is_err());
+    let rejected = json!({"plan_id":draft["plan_id"],"digest":draft["digest"],"operation_id":id()});
+    assert!(call("review_confirm", rejected.clone()).is_err());
+    assert!(call("review_confirm", rejected).is_err());
     assert_eq!(CALLS.load(Ordering::SeqCst), 0);
     with_session(&json!({"session":session}), |s| {
         s.catalog.review_configure(
@@ -163,10 +168,21 @@ fn synthetic_pilot_real_derivatives_and_replays() -> Result<()> {
     assert!(call("review_advance", advance(&cached)).is_err());
     // A new provider fingerprint invalidates an otherwise live cache hit.
     with_session(&json!({"session":session}), |s| {
+        let key = id();
+        let prior = &s.review.visible[read["jobs"][0]["request_id"].as_str().unwrap()];
+        s.review.visible.insert(
+            key.clone(),
+            Visible {
+                record: prior.record.clone(),
+                labels: prior.labels.clone(),
+                seq: prior.seq,
+            },
+        );
         let db = Store::open(&s.catalog)?;
         db.observe(deepseek::MODEL, Some("next-build"))?;
         db.observe(deepseek::MODEL, None)?;
         let stale = status(s)?;
+        assert!(!s.review.visible.contains_key(&key));
         assert!(stale["jobs"][0]["result"].is_null() && stale["jobs"][0]["fusion"].is_null());
         Ok(())
     })?;

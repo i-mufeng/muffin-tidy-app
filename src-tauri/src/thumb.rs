@@ -152,7 +152,17 @@ fn decode_media(path: &Path, max_size: u32, require_oriented_still: bool) -> Res
     let mut input = BufReader::new(std::fs::File::open(path)?);
     // JPEG 可能附带任意长度的动态视频。先按文件头分流，失败时禁止回退到整文件读取。
     if input.fill_buf()?.starts_with(&[0xff, 0xd8]) {
-        return decode_jpeg_scaled(input, max_size);
+        // jpeg-decoder otherwise fans out across the global Rayon pool even
+        // for a single preview. Share two workers across both image permits.
+        static JPEG_POOL: once_cell::sync::OnceCell<rayon::ThreadPool> =
+            once_cell::sync::OnceCell::new();
+        let pool = JPEG_POOL.get_or_try_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(|i| format!("jpeg-{i}"))
+                .build()
+        })?;
+        return pool.install(move || decode_jpeg_scaled(input, max_size));
     }
 
     // 视频：Windows Shell 缩略图提供程序提取代表帧（资源管理器同款机制）
