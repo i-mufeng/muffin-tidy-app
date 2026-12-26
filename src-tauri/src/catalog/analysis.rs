@@ -60,7 +60,7 @@ pub(super) fn read_frame_live(
     // CPU and D3D11 analysis that does not run through the semantic worker.
     crate::vision::yield_to_preview(&live)?;
     let _permit = ImagePermit::background_while(live).context("分析已停止")?;
-    let src = match thumb::decode_original(path, 512) {
+    let src = match thumb::decode_analysis(path, 512) {
         Ok(src) => src,
         Err(e) if e.is::<rayon::ThreadPoolBuildError>() => return Err(e),
         Err(_) => return Ok(None),
@@ -604,41 +604,52 @@ fn compare_interactive_latency() -> Result<()> {
         read_frame(&path, true)?.is_some_and(|f| f.embedding.len() == 192),
         "D3D11 required"
     );
-    for (mode, hardware) in [("idle", None), ("cpu", Some(false)), ("gpu", Some(true))] {
-        let mut times = Vec::new();
-        let finished = AtomicBool::new(false);
-        let count = AtomicUsize::new(0);
-        let start = Instant::now();
-        std::thread::scope(|scope| -> Result<()> {
-            let worker = scope.spawn(|| -> Result<()> {
-                if let Some(hardware) = hardware {
-                    while !finished.load(Ordering::Acquire) {
-                        ensure!(read_frame(&path, hardware)?.is_some(), "decode failure");
-                        count.fetch_add(1, Ordering::Relaxed);
+    for (n, gap_ms) in [(24usize, 0u64), (100, 16)] {
+        for (mode, hardware) in [("idle", None), ("cpu", Some(false)), ("gpu", Some(true))] {
+            let mut times = Vec::new();
+            let finished = AtomicBool::new(false);
+            let count = AtomicUsize::new(0);
+            let mut completed = 0;
+            let start = Instant::now();
+            std::thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| -> Result<()> {
+                    if let Some(hardware) = hardware {
+                        while !finished.load(Ordering::Acquire) {
+                            ensure!(read_frame(&path, hardware)?.is_some(), "decode failure");
+                            count.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
-                Ok(())
-            });
-            let run = (|| -> Result<()> {
-                for _ in 0..24 {
-                    let t = Instant::now();
-                    sample()?;
-                    times.push(t.elapsed().as_millis());
-                }
-                Ok(())
-            })();
-            finished.store(true, Ordering::Release);
-            worker.join().expect("background worker")?;
-            run
-        })?;
-        times.sort_unstable();
-        eprintln!(
-            "latency {mode} n=24 p50={}ms p95={}ms analyzed={} elapsed={}ms",
-            times[11],
-            times[22],
-            count.load(Ordering::Relaxed),
-            start.elapsed().as_millis()
-        );
+                    Ok(())
+                });
+                let run = (|| -> Result<()> {
+                    for _ in 0..n {
+                        if gap_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(gap_ms));
+                        }
+                        let t = Instant::now();
+                        sample()?;
+                        times.push(t.elapsed().as_millis());
+                    }
+                    Ok(())
+                })();
+                completed = count.load(Ordering::Acquire);
+                finished.store(true, Ordering::Release);
+                worker.join().expect("background worker")?;
+                run
+            })?;
+            times.sort_unstable();
+            eprintln!(
+                "latency {mode} n={n} gap={gap_ms}ms p50={}ms p95={}ms in_window={completed} analyzed={} elapsed={}ms",
+                times[n / 2 - 1],
+                times[(n * 95).div_ceil(100) - 1],
+                count.load(Ordering::Relaxed),
+                start.elapsed().as_millis()
+            );
+            ensure!(
+                gap_ms == 0 || hardware.is_none() || completed > 0,
+                "no rule analysis completed between previews"
+            );
+        }
     }
     Ok(())
 }

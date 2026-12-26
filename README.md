@@ -163,3 +163,7 @@ bun run tauri dev
 | [thumb.rs](./src-tauri/src/thumb.rs) · [portable.rs](./src-tauri/src/portable.rs) | 预览缓存和 Windows 手机导入 |
 | [export.rs](./src-tauri/src/export.rs) | 导出计划、校验、复制和日志 |
 | [docs/INDEX.md](./docs/INDEX.md) | 设计与开发文档 |
+
+## 第三方致谢
+
+本地预览使用 [jpeg-encoder](./docs/jpeg-encoder-notices.txt) 编码。This software is based in part on the work of the Independent JPEG Group.

@@ -8,6 +8,7 @@ interface Job {
   key: string;
   path: string;
   started: boolean;
+  focused: number;
   subscribers: Set<Subscriber>;
 }
 
@@ -33,7 +34,10 @@ export function createMediaQueue(run: (key: string) => Promise<string>, concurre
 
   function drain() {
     while (running < concurrency && pending.length) {
-      const job = pending.shift()!;
+      // Keep insertion order intact: when the last focused subscription
+      // goes away, a shared grid job resumes its original FIFO position.
+      const index = pending.findIndex(job => job.focused > 0);
+      const job = index < 0 ? pending.shift()! : pending.splice(index, 1)[0];
       job.started = true;
       running++;
       void (async () => {
@@ -44,14 +48,18 @@ export function createMediaQueue(run: (key: string) => Promise<string>, concurre
     }
   }
 
-  return (path: string, signal?: AbortSignal, revision?: string): Promise<string> => {
+  return (path: string, signal?: AbortSignal, revision?: string, priority: "normal" | "focus" = "normal"): Promise<string> => {
     const key = revision ? JSON.stringify([path, revision]) : path;
     if (signal?.aborted) return Promise.reject(cancelled());
     let job = jobs.get(key);
     if (!job) {
-      // Prioritize newly visible media when a caller does not cancel stale work.
-      if (pending.length >= maxPending) settle(pending.shift()!, undefined, cancelled());
-      job = { key, path, started: false, subscribers: new Set() };
+      // Drop the oldest normal request first. Grid churn must not evict focus.
+      if (pending.length >= maxPending) {
+        const index = pending.findIndex(job => job.focused === 0);
+        if (index < 0 && priority === "normal") return Promise.reject(cancelled());
+        settle(pending.splice(Math.max(0, index), 1)[0], undefined, cancelled());
+      }
+      job = { key, path, started: false, focused: 0, subscribers: new Set() };
       jobs.set(key, job);
       pending.push(job);
     }
@@ -62,6 +70,7 @@ export function createMediaQueue(run: (key: string) => Promise<string>, concurre
         abort: () => {
           signal?.removeEventListener("abort", subscriber.abort);
           target.subscribers.delete(subscriber);
+          if (priority === "focus") target.focused--;
           reject(cancelled());
           if (!target.started && target.subscribers.size === 0) {
             pending.splice(pending.indexOf(target), 1);
@@ -70,6 +79,7 @@ export function createMediaQueue(run: (key: string) => Promise<string>, concurre
         },
       };
       target.subscribers.add(subscriber);
+      if (priority === "focus") target.focused++;
       signal?.addEventListener("abort", subscriber.abort, { once: true });
     });
     drain();

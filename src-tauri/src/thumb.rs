@@ -69,12 +69,57 @@ const NEEDS_WIC: &[&str] = &[
 // ─────────────────────────── public API ────────────────────────────────────
 
 pub fn get_thumb(path: &Path) -> Result<Vec<u8>> {
-    get_jpeg_at_size(path, THUMB_SIZE)
+    get_jpeg_at_size(path, THUMB_SIZE, Lane::Display)
+}
+
+pub(crate) fn preload_thumb(path: &Path) -> Result<Vec<u8>> {
+    get_jpeg_at_size(path, THUMB_SIZE, Lane::Batch)
 }
 
 /// For full-size preview panel.
 pub fn get_preview(path: &Path) -> Result<Vec<u8>> {
-    get_jpeg_at_size(path, PREVIEW_SIZE)
+    get_jpeg_at_size(path, PREVIEW_SIZE, Lane::Display)
+}
+
+#[derive(Clone, Copy)]
+enum Lane {
+    Display,
+    Batch,
+}
+
+impl Lane {
+    // A long preload or analysis decode should not occupy the pool used by
+    // the next click. ImagePermit still bounds total live image buffers to two.
+    fn pool(self) -> Result<&'static rayon::ThreadPool> {
+        use once_cell::sync::OnceCell;
+        static DISPLAY: OnceCell<rayon::ThreadPool> = OnceCell::new();
+        static BATCH: OnceCell<rayon::ThreadPool> = OnceCell::new();
+        let (pool, name) = match self {
+            Self::Display => (&DISPLAY, "display"),
+            Self::Batch => (&BATCH, "batch"),
+        };
+        Ok(pool.get_or_try_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .thread_name(move |i| format!("jpeg-{name}-{i}"))
+                .start_handler(move |_| {
+                    #[cfg(windows)]
+                    if matches!(self, Self::Display) {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                        };
+                        // SAFETY: only these two dedicated display workers use
+                        // the current-thread pseudo-handle. No borrowed executor
+                        // or global priority changes. Failure leaves normal priority.
+                        unsafe {
+                            let _ =
+                                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                        }
+                    }
+                })
+                .build()
+        })?)
+    }
 }
 
 // ─────────────────────────── internals ─────────────────────────────────────
@@ -115,30 +160,43 @@ fn write_cached(cache: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn get_jpeg_at_size(path: &Path, max_size: u32) -> Result<Vec<u8>> {
+fn get_jpeg_at_size(path: &Path, max_size: u32, lane: Lane) -> Result<Vec<u8>> {
     let cache = cache_path_for(path, max_size)?;
     if let Some(bytes) = read_cached(&cache, max_size) {
         return Ok(bytes);
     }
     // 编解码器缺失或媒体损坏，让界面保留已加载的缩略图并显示失败状态。
-    let bytes = generate_jpeg(path, max_size)?;
+    let bytes = generate_jpeg(path, max_size, lane)?;
     if cache_path_for(path, max_size)? == cache {
         let _ = write_cached(&cache, &bytes);
     }
     Ok(bytes)
 }
 
-fn generate_jpeg(path: &Path, max_size: u32) -> Result<Vec<u8>> {
-    encode_resized(decode_media(path, max_size, false)?, max_size)
+fn generate_jpeg(path: &Path, max_size: u32, lane: Lane) -> Result<Vec<u8>> {
+    let image = decode_media(path, max_size, false, lane)?;
+    match lane {
+        Lane::Display => encode_resized(image, max_size),
+        Lane::Batch => encode(image, max_size),
+    }
 }
 
 // Keep analysis and comparison on the same bounded, oriented decode path.
 // Never turn a missing codec or a placeholder into a ranking signal.
 pub(crate) fn decode_original(path: &Path, max_size: u32) -> Result<DynamicImage> {
-    decode_media(path, max_size, true)
+    decode_media(path, max_size, true, Lane::Display)
 }
 
-fn decode_media(path: &Path, max_size: u32, require_oriented_still: bool) -> Result<DynamicImage> {
+pub(crate) fn decode_analysis(path: &Path, max_size: u32) -> Result<DynamicImage> {
+    decode_media(path, max_size, true, Lane::Batch)
+}
+
+fn decode_media(
+    path: &Path,
+    max_size: u32,
+    require_oriented_still: bool,
+    lane: Lane,
+) -> Result<DynamicImage> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -152,17 +210,9 @@ fn decode_media(path: &Path, max_size: u32, require_oriented_still: bool) -> Res
     let mut input = BufReader::new(std::fs::File::open(path)?);
     // JPEG 可能附带任意长度的动态视频。先按文件头分流，失败时禁止回退到整文件读取。
     if input.fill_buf()?.starts_with(&[0xff, 0xd8]) {
-        // jpeg-decoder otherwise fans out across the global Rayon pool even
-        // for a single preview. Share two workers across both image permits.
-        static JPEG_POOL: once_cell::sync::OnceCell<rayon::ThreadPool> =
-            once_cell::sync::OnceCell::new();
-        let pool = JPEG_POOL.get_or_try_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(2)
-                .thread_name(|i| format!("jpeg-{i}"))
-                .build()
-        })?;
-        return pool.install(move || decode_jpeg_scaled(input, max_size));
+        return lane
+            .pool()?
+            .install(move || decode_jpeg_scaled(input, max_size));
     }
 
     // 视频：Windows Shell 缩略图提供程序提取代表帧（资源管理器同款机制）
@@ -194,6 +244,21 @@ fn decode_media(path: &Path, max_size: u32, require_oriented_still: bool) -> Res
 
 /// JPEG DCT 降采样解码：jpeg-decoder 在解码时直接降到 ≥max_size 的最近 1/2ⁿ，
 /// 输出按 DCT 缩小；渐进 JPEG 仍可能分配原图系数，因此另设原图预算。
+fn check_progressive_budget(source: (u16, u16), scaled: (u16, u16), components: u64) -> Result<()> {
+    // Progressive scans may retain all i16 coefficient blocks and queue
+    // another component's rows for completion. Account for full-resolution
+    // blocks even when DCT scaling produces a much smaller preview.
+    let padded = |n: u16| u64::from(n).div_ceil(8) * 8;
+    let blocks = padded(source.0) * padded(source.1);
+    let pixels = padded(scaled.0) * padded(scaled.1);
+    let working_bytes = 2 * (components + 1) * blocks + 2 * components * pixels;
+    anyhow::ensure!(
+        working_bytes <= DECODE_BUDGET,
+        "progressive JPEG exceeds decoding budget"
+    );
+    Ok(())
+}
+
 fn decode_jpeg_scaled(input: impl Read, max_size: u32) -> Result<DynamicImage> {
     use jpeg_decoder::{Decoder, PixelFormat};
 
@@ -211,6 +276,14 @@ fn decode_jpeg_scaled(input: impl Read, max_size: u32) -> Result<DynamicImage> {
     let target = max_size.min(u16::MAX as u32) as u16;
     let (w, h) = dec.scale(target, target)?;
     checked_image_bytes(u32::from(w), u32::from(h), 4)?;
+    if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive {
+        let components = match info.pixel_format {
+            PixelFormat::CMYK32 => 4,
+            PixelFormat::RGB24 => 3,
+            PixelFormat::L8 | PixelFormat::L16 => 1,
+        };
+        check_progressive_budget((info.width, info.height), (w, h), components)?;
+    }
     let mut data = dec.decode()?;
     let orientation = dec
         .exif_data()
@@ -248,6 +321,11 @@ fn decode_jpeg_scaled(input: impl Read, max_size: u32) -> Result<DynamicImage> {
 }
 
 pub(crate) fn encode_resized(img: DynamicImage, max_size: u32) -> Result<Vec<u8>> {
+    Lane::Display.pool()?.install(move || encode(img, max_size))
+}
+
+fn encode(img: DynamicImage, max_size: u32) -> Result<Vec<u8>> {
+    const QUALITY: u8 = 82;
     // 解码侧已降采样，这里只是精修到目标边长（小图缩放，开销很低）
     let thumb = if img.width() > max_size || img.height() > max_size {
         img.thumbnail(max_size, max_size)
@@ -255,8 +333,21 @@ pub(crate) fn encode_resized(img: DynamicImage, max_size: u32) -> Result<Vec<u8>
         img
     };
     let mut buf = Vec::new();
-    let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82);
-    thumb.write_with_encoder(enc)?;
+    if let Some(rgb) = thumb.as_rgb8() {
+        // Common preview path. Runtime AVX2 detection falls back to scalar
+        // encoding. Keep full chroma resolution even at quality below 90.
+        let mut enc = jpeg_encoder::Encoder::new(&mut buf, QUALITY);
+        enc.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+        enc.encode(
+            rgb.as_raw(),
+            rgb.width().try_into()?,
+            rgb.height().try_into()?,
+            jpeg_encoder::ColorType::Rgb,
+        )?;
+    } else {
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, QUALITY);
+        thumb.write_with_encoder(enc)?;
+    }
     Ok(buf)
 }
 
@@ -541,7 +632,7 @@ mod memory_tests {
             let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             file.set_len(1024 * 1024).unwrap();
             drop(file);
-            assert!(generate_jpeg(&path, 320).is_err());
+            assert!(generate_jpeg(&path, 320, Lane::Display).is_err());
         }
     }
 
@@ -551,11 +642,63 @@ mod memory_tests {
         image::RgbImage::from_pixel(1600, 1000, image::Rgb([80, 120, 160]))
             .save(&path)
             .unwrap();
-        let result = generate_jpeg(&path, 320);
+        let result = generate_jpeg(&path, 320, Lane::Display);
         let _ = std::fs::remove_file(path);
         let decoded = image::load_from_memory(&result.unwrap()).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (320, 200));
     }
+    #[test]
+    fn progressive_budget_accounts_for_cmyk_rows_and_scaled_planes() {
+        assert!(check_progressive_budget((5800, 5700), (725, 713), 4).is_err());
+        assert!(check_progressive_budget((6000, 4000), (3000, 2000), 3).is_ok());
+        assert!(check_progressive_budget((6000, 4000), (6000, 4000), 3).is_err());
+        assert!(check_progressive_budget((65535, 65535), (1, 1), 1).is_err());
+    }
+
+    #[test]
+    fn batch_and_display_use_separate_workers_with_identical_jpeg_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("burst.jpg");
+        let src = image::RgbImage::from_fn(1600, 1000, |x, y| {
+            image::Rgb([(x / 7) as u8, (y / 4) as u8, ((x + y) / 8) as u8])
+        });
+        src.save(&path)?;
+        assert!(!std::ptr::eq(Lane::Display.pool()?, Lane::Batch.pool()?));
+        std::thread::scope(|s| -> Result<()> {
+            let preloader = s.spawn(|| generate_jpeg(&path, THUMB_SIZE, Lane::Batch));
+            let preview = generate_jpeg(&path, THUMB_SIZE, Lane::Display)?;
+            assert_eq!(preview, preloader.join().expect("preloader")?);
+            Ok(())
+        })?;
+        let analysis = decode_analysis(&path, 512)?;
+        assert_eq!(decode_original(&path, 512)?.as_bytes(), analysis.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn rgb_previews_keep_full_chroma_and_partial_blocks() {
+        let color = [21u8, 108, 212];
+        for (width, height) in [(1, 1), (7, 15), (33, 19), (319, 199)] {
+            let image = image::RgbImage::from_pixel(width, height, image::Rgb(color));
+            let bytes = encode_resized(DynamicImage::ImageRgb8(image), THUMB_SIZE).unwrap();
+            // Baseline SOF0 contains three components, each sampled 1×1.
+            let start = bytes.windows(2).position(|m| m == [0xff, 0xc0]).unwrap();
+            assert_eq!(bytes[start + 9], 3);
+            for offset in [11, 14, 17] {
+                assert_eq!(bytes[start + offset], 0x11);
+            }
+            let decoded = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            assert_eq!(decoded.dimensions(), (width, height));
+            for pixel in decoded.pixels() {
+                assert!(pixel
+                    .0
+                    .into_iter()
+                    .zip(color)
+                    .all(|(x, y)| x.abs_diff(y) <= 3));
+            }
+        }
+    }
+
     #[test]
     fn jpeg_exif_orientation_is_applied_to_preview() {
         let path = std::env::temp_dir().join(format!("tidy-oriented-{}.jpg", std::process::id()));
@@ -581,7 +724,7 @@ mod memory_tests {
         jpeg.extend_from_slice(exif);
         jpeg.extend_from_slice(&encoded[2..]);
         std::fs::write(&path, jpeg).unwrap();
-        let result = generate_jpeg(&path, 2048);
+        let result = generate_jpeg(&path, 2048, Lane::Display);
         let _ = std::fs::remove_file(path);
         let decoded = image::load_from_memory(&result.unwrap()).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (40, 80));
@@ -592,7 +735,7 @@ mod memory_tests {
         let sample = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
         std::fs::write(sample.path(), b"not a JPEG").unwrap();
         for size in [THUMB_SIZE, PREVIEW_SIZE] {
-            assert!(get_jpeg_at_size(sample.path(), size).is_err());
+            assert!(get_jpeg_at_size(sample.path(), size, Lane::Display).is_err());
             assert!(!cache_path_for(sample.path(), size).unwrap().exists());
         }
     }

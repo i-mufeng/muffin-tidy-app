@@ -2149,6 +2149,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.106"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2417,6 +2423,7 @@ dependencies = [
  "http-range",
  "image",
  "jpeg-decoder",
+ "jpeg-encoder",
  "moxcms",
  "nom-exif 3.8.0",
  "once_cell",
@@ -4350,7 +4357,7 @@ dependencies = [
 [[package]]
 name = "tidy-catalog"
 version = "0.1.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=120cef677c347f4d3478d35d7fa0e05334ec8e43#120cef677c347f4d3478d35d7fa0e05334ec8e43"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=37b34bfd690d3b0634087c2b94d0872129cd7c97#37b34bfd690d3b0634087c2b94d0872129cd7c97"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4374,7 +4381,7 @@ dependencies = [
 [[package]]
 name = "tidy-core"
 version = "0.1.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=120cef677c347f4d3478d35d7fa0e05334ec8e43#120cef677c347f4d3478d35d7fa0e05334ec8e43"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=37b34bfd690d3b0634087c2b94d0872129cd7c97#37b34bfd690d3b0634087c2b94d0872129cd7c97"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4390,7 +4397,7 @@ dependencies = [
 [[package]]
 name = "tidy-fixtures"
 version = "1.0.0"
-source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=120cef677c347f4d3478d35d7fa0e05334ec8e43#120cef677c347f4d3478d35d7fa0e05334ec8e43"
+source = "git+https://github.com/i-mufeng/muffin-tidy.git?rev=37b34bfd690d3b0634087c2b94d0872129cd7c97#37b34bfd690d3b0634087c2b94d0872129cd7c97"
 dependencies = [
  "filetime",
  "serde",

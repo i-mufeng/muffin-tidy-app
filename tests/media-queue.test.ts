@@ -50,6 +50,77 @@ describe("bounded media request queue", () => {
     expect(await retained).toBe("shared-image");
   });
 
+  test("a new focused revision runs ahead of older grid work without sharing stale pixels", async () => {
+    const { queue, started, tasks } = harness(1);
+    const active = queue("active");
+    const stale = queue("photo", undefined, "v1");
+    const focused = queue("photo", undefined, "v2", "focus");
+    tasks.get("active")!.resolve("active");
+    await active;
+    tasks.get("photo")!.resolve("new");
+    expect(await focused).toBe("new");
+    expect(started).toEqual(["active", "photo", "photo"]);
+    tasks.get("photo")!.resolve("old");
+    expect(await stale).toBe("old");
+  });
+
+  test("focus promotes a queued grid decode while any focused subscriber remains", async () => {
+    const { queue, started, tasks } = harness(1, 2);
+    const active = queue("active");
+    const older = queue("older");
+    const card = queue("photo", undefined, "v1");
+    const controller = new AbortController();
+    const panel = queue("photo", controller.signal, "v1", "focus").catch(error => error.name);
+    const lightbox = queue("photo", undefined, "v1", "focus");
+    controller.abort();
+    expect(await panel).toBe("AbortError");
+    expect(started).toEqual(["active"]);
+    tasks.get("active")!.resolve("active");
+    await active;
+    expect(started).toEqual(["active", "photo"]);
+    tasks.get("photo")!.resolve("shared");
+    expect(await Promise.all([card, lightbox])).toEqual(["shared", "shared"]);
+    expect(started).toEqual(["active", "photo", "older"]);
+    tasks.get("older")!.resolve("older");
+    await older;
+  });
+
+  test("cancelling the last focused subscriber restores the grid job's FIFO position", async () => {
+    const { queue, started, tasks } = harness(1);
+    const active = queue("active");
+    const older = queue("older");
+    const card = queue("photo");
+    const newer = queue("newer");
+    const controller = new AbortController();
+    const panel = queue("photo", controller.signal, undefined, "focus").catch(error => error.name);
+    controller.abort();
+    expect(await panel).toBe("AbortError");
+    for (const [path, result] of [["active", active], ["older", older], ["photo", card], ["newer", newer]] as const) {
+      expect(started[started.length - 1]).toBe(path);
+      tasks.get(path)!.resolve(path);
+      expect(await result).toBe(path);
+    }
+  });
+
+  test("grid pressure evicts only normal work and cannot displace focus at capacity", async () => {
+    const { queue, started, tasks } = harness(1, 2);
+    const active = queue("active");
+    const panel = queue("panel", undefined, undefined, "focus");
+    const stale = queue("stale").catch(error => error.name);
+    const grid = queue("grid").catch(error => error.name);
+    expect(await stale).toBe("AbortError");
+    const next = queue("next", undefined, undefined, "focus");
+    expect(await grid).toBe("AbortError");
+    expect(await queue("new-grid").catch(error => error.name)).toBe("AbortError");
+    tasks.get("active")!.resolve("active");
+    await active;
+    tasks.get("panel")!.resolve("panel");
+    await panel;
+    tasks.get("next")!.resolve("next");
+    await next;
+    expect(started).toEqual(["active", "panel", "next"]);
+  });
+
   test("unmounted queued consumers never start native work", async () => {
     const { queue, started, tasks } = harness(1);
     const first = queue("first");

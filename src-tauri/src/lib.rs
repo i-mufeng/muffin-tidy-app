@@ -9,10 +9,11 @@ mod stream;
 mod thumb;
 mod vision;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
 use tauri_plugin_fs::FsExt;
 
 struct ScannedAsset {
@@ -349,7 +350,7 @@ async fn preload_thumbnails(
                 }
                 let path = Path::new(p);
                 if current_media(path, None).is_some() {
-                    let _ = thumb::get_thumb(path);
+                    let _ = thumb::preload_thumb(path);
                 }
                 drop(permit);
                 if SCAN_GENERATION.load(Ordering::Relaxed) != generation {
@@ -392,28 +393,103 @@ struct ImageJobs {
     active: usize,
     previews: usize,
     queued_previews: usize,
-    queued_background: usize,
+    queued_background: VecDeque<u64>,
+    next_ticket: u64,
     consecutive_previews: usize,
-    last_preview: Option<std::time::Instant>,
+    last_preview: Option<Instant>,
+    model_gap_used: Option<Instant>,
 }
 impl ImageJobs {
+    const QUIET: Duration = Duration::from_millis(90);
+    const MODEL_INTERVAL: Duration = Duration::from_millis(320);
+    const MAX_DEFER: Duration = Duration::from_secs(1);
+    const CANCEL_POLL: Duration = Duration::from_millis(40);
+    const PREVIEW_BURST: usize = 16;
+
+    fn quiet_in(&self, now: Instant) -> Duration {
+        self.last_preview.map_or(Duration::ZERO, |t| {
+            Self::QUIET.saturating_sub(now.saturating_duration_since(t))
+        })
+    }
+
     fn can_run(&self, foreground: bool) -> bool {
+        self.can_run_at(foreground, Instant::now())
+    }
+
+    fn can_run_at(&self, foreground: bool, now: Instant) -> bool {
+        // While browsing, one decoder stays available for the next click.
+        // A background job already running counts towards fairness, so it
+        // must not block a preview from taking the other slot.
+        if self.active >= 2 {
+            return false;
+        }
+        if self.active > self.previews && (self.preview_pending() || !self.quiet_in(now).is_zero())
+        {
+            return foreground;
+        }
         // Prioritize clicks, but let an already queued background job take
         // one slot after a run of previews even on a continuous scroll.
-        let background_due = self.queued_background > 0 && self.consecutive_previews >= 16;
-        self.active < 2
-            && if foreground {
-                !background_due
-            } else {
-                self.queued_previews == 0 || background_due
-            }
+        let background_due =
+            !self.queued_background.is_empty() && self.consecutive_previews >= Self::PREVIEW_BURST;
+        if foreground {
+            !background_due
+        } else {
+            self.queued_previews == 0 || background_due
+        }
+    }
+
+    fn enqueue_background(&mut self) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket.wrapping_add(1);
+        self.queued_background.push_back(ticket);
+        ticket
+    }
+
+    fn background_turn(&self, ticket: u64) -> bool {
+        self.queued_background.front() == Some(&ticket) && self.can_run(false)
+    }
+
+    fn cancel_background(&mut self, ticket: u64) {
+        self.queued_background.retain(|&t| t != ticket);
+        if self.queued_background.is_empty() {
+            self.consecutive_previews = 0;
+        }
+    }
+
+    // No permit is held during the wait. Cache reads can start as soon as
+    // previews drain. For heavier work, dispatch on a *new* completion after
+    // the minimum interval, not on a timer partway through the next UI gap.
+    // Only one of tensor preparation and inference can consume that gap.
+    fn defer_for_preview(&mut self, since: Instant, now: Instant, model: bool) -> Option<Duration> {
+        let remaining = Self::MAX_DEFER.saturating_sub(now.saturating_duration_since(since));
+        if remaining.is_zero() {
+            // Even an unbroken preview queue must let the producer enter
+            // the fair decoder queue. This does not grant a decoder slot.
+            return None;
+        }
+        if self.preview_pending() {
+            return Some(remaining);
+        }
+        let quiet_in = self.quiet_in(now);
+        if !model || quiet_in.is_zero() {
+            return None;
+        }
+        if self.model_gap_used != self.last_preview
+            && self.last_preview?.saturating_duration_since(since) >= Self::MODEL_INTERVAL
+        {
+            self.model_gap_used = self.last_preview;
+            return None;
+        }
+        Some(remaining.min(quiet_in))
     }
 
     fn wake_next(&self) {
         if self.queued_previews > 0 && self.can_run(true) {
             PREVIEW_READY.notify_one();
-        } else if self.queued_background > 0 && self.can_run(false) {
-            BACKGROUND_READY.notify_one();
+        } else if !self.queued_background.is_empty() && self.can_run(false) {
+            // Condvars do not promise FIFO notification. Only the first
+            // ticket can take the slot, even if a preloader immediately retries.
+            BACKGROUND_READY.notify_all();
         }
     }
 
@@ -425,6 +501,20 @@ static IMAGE_JOBS: std::sync::LazyLock<std::sync::Mutex<ImageJobs>> =
     std::sync::LazyLock::new(Default::default);
 static PREVIEW_READY: std::sync::Condvar = std::sync::Condvar::new();
 static BACKGROUND_READY: std::sync::Condvar = std::sync::Condvar::new();
+static PREVIEWS_DRAINED: std::sync::Condvar = std::sync::Condvar::new();
+
+// Remove a cancelled ticket even if a callback unwinds while it is at the head.
+#[derive(Default)]
+struct PendingDecode(Option<u64>);
+impl Drop for PendingDecode {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.0 {
+            let mut jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.cancel_background(ticket);
+            jobs.wake_next();
+        }
+    }
+}
 
 struct ImagePermit {
     foreground: bool,
@@ -438,8 +528,9 @@ impl ImagePermit {
         }
         jobs.queued_previews -= 1;
         jobs.previews += 1;
-        if jobs.queued_background > 0 {
-            jobs.consecutive_previews += 1;
+        if !jobs.queued_background.is_empty() {
+            jobs.consecutive_previews =
+                (jobs.consecutive_previews + 1).min(ImageJobs::PREVIEW_BURST);
         }
         jobs.active += 1;
         // Both slots may have been returned before the last waiter woke up.
@@ -454,26 +545,27 @@ impl ImagePermit {
         if !live() {
             return None;
         }
+        // On unwinding drop the queue lock before the ticket guard.
+        let mut pending = PendingDecode::default();
         let mut jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        jobs.queued_background += 1;
-        while !jobs.can_run(false) {
-            let (guard, _) = BACKGROUND_READY
-                .wait_timeout(jobs, std::time::Duration::from_millis(40))
-                .unwrap_or_else(|e| e.into_inner());
-            // Cancellation may take its own gate. Never call it under the queue lock.
-            drop(guard);
-            let cancelled = !live();
-            jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-            if cancelled {
-                jobs.queued_background -= 1;
-                if jobs.queued_background == 0 {
-                    jobs.consecutive_previews = 0;
+        if !jobs.queued_background.is_empty() || !jobs.can_run(false) {
+            let ticket = jobs.enqueue_background();
+            pending.0 = Some(ticket);
+            while !jobs.background_turn(ticket) {
+                drop(
+                    BACKGROUND_READY
+                        .wait_timeout(jobs, ImageJobs::CANCEL_POLL)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                // Cancellation may take its own gate. Never call it under the queue lock.
+                if !live() {
+                    return None;
                 }
-                jobs.wake_next();
-                return None;
+                jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             }
+            jobs.queued_background.pop_front();
+            pending.0 = None;
         }
-        jobs.queued_background -= 1;
         jobs.consecutive_previews = 0;
         jobs.active += 1;
         jobs.wake_next();
@@ -487,7 +579,10 @@ impl Drop for ImagePermit {
         let mut jobs = IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         if self.foreground {
             jobs.previews -= 1;
-            jobs.last_preview = Some(std::time::Instant::now());
+            jobs.last_preview = Some(Instant::now());
+            if !jobs.preview_pending() {
+                PREVIEWS_DRAINED.notify_all();
+            }
         }
         jobs.active -= 1;
         jobs.wake_next();
@@ -520,16 +615,137 @@ fn pending_previews_take_the_next_free_decode_slot() {
     jobs.active -= 1;
     assert!(jobs.preview_pending() && jobs.can_run(true));
     assert!(!jobs.can_run(false));
-    jobs.queued_background = 1;
+    let ticket = jobs.enqueue_background();
     jobs.consecutive_previews = 16;
-    assert!(!jobs.can_run(true) && jobs.can_run(false));
-    jobs.queued_background = 0;
-    jobs.consecutive_previews = 0;
-    jobs.queued_previews = 0;
+    // A running background decode already takes one slot. If both active
+    // decodes were previews instead, the next free slot goes to background.
+    assert!(jobs.can_run(true) && !jobs.can_run(false));
     jobs.previews = 1;
+    assert!(!jobs.can_run(true) && jobs.can_run(false));
+    jobs.cancel_background(ticket);
+    jobs.queued_previews = 0;
     assert!(jobs.preview_pending() && jobs.can_run(false));
     jobs.previews = 0;
     assert!(!jobs.preview_pending());
+}
+
+#[test]
+fn browsing_reserves_a_decoder_until_the_quiet_period_ends() {
+    let now = Instant::now();
+    let mut jobs = ImageJobs {
+        active: 1,
+        last_preview: Some(now),
+        ..Default::default()
+    };
+    assert!(jobs.can_run_at(true, now));
+    assert!(!jobs.can_run_at(false, now));
+    assert!(jobs.can_run_at(false, now + ImageJobs::QUIET));
+    jobs.active = 2;
+    assert!(!jobs.can_run_at(true, now + ImageJobs::QUIET));
+    assert!(!jobs.can_run_at(false, now + ImageJobs::QUIET));
+}
+
+#[test]
+fn background_decoders_cannot_barge_or_leave_cancelled_tickets() {
+    let mut jobs = ImageJobs {
+        active: 1,
+        previews: 1,
+        queued_previews: 1,
+        consecutive_previews: ImageJobs::PREVIEW_BURST,
+        ..Default::default()
+    };
+    let stale = jobs.enqueue_background();
+    let model = jobs.enqueue_background();
+    let preload = jobs.enqueue_background();
+    assert!(jobs.background_turn(stale));
+    assert!(!jobs.background_turn(model));
+    jobs.cancel_background(stale);
+    assert!(jobs.background_turn(model));
+    assert!(!jobs.background_turn(preload));
+    jobs.cancel_background(preload);
+    assert!(jobs.background_turn(model));
+    jobs.cancel_background(model);
+    assert!(jobs.can_run(true));
+    assert_eq!(jobs.consecutive_previews, 0);
+}
+
+#[test]
+fn preview_gaps_stagger_model_stages_without_delaying_cache_or_idle_work() {
+    let start = Instant::now();
+    let mut jobs = ImageJobs::default();
+    assert_eq!(jobs.defer_for_preview(start, start, true), None);
+    let due = start + ImageJobs::MODEL_INTERVAL;
+    jobs.last_preview = Some(due - Duration::from_millis(5));
+    assert_eq!(jobs.defer_for_preview(start, due, false), None);
+    assert!(jobs.defer_for_preview(start, due, true).is_some());
+    let fresh = due + Duration::from_millis(10);
+    jobs.last_preview = Some(fresh);
+    assert_eq!(jobs.defer_for_preview(start, fresh, true), None);
+    assert_eq!(
+        jobs.defer_for_preview(start, fresh, true),
+        Some(ImageJobs::QUIET)
+    );
+    let next = fresh + Duration::from_millis(25);
+    jobs.last_preview = Some(next);
+    assert_eq!(jobs.defer_for_preview(start, next, true), None);
+    let quiet = next + ImageJobs::QUIET;
+    assert_eq!(jobs.defer_for_preview(quiet, quiet, true), None);
+}
+
+#[test]
+fn preview_queue_cannot_starve_a_model_batch_or_bypass_decoder_capacity() {
+    let mut jobs = ImageJobs {
+        active: 2,
+        previews: 2,
+        queued_previews: 1,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let end = start + ImageJobs::MAX_DEFER;
+    for model in [false, true] {
+        let tick = Duration::from_millis(1);
+        assert_eq!(jobs.defer_for_preview(start, end - tick, model), Some(tick));
+        assert_eq!(jobs.defer_for_preview(start, end, model), None);
+        assert!(!jobs.can_run_at(false, end));
+    }
+}
+
+#[test]
+fn continuous_preview_gaps_admit_full_batches_in_every_round() {
+    // Reproduce alternating 100-frame rounds on a virtual clock. Leave
+    // 16ms between 9ms previews, spend 24ms per tensor and 40ms in inference.
+    // This mirrors the sequential app path (no overlap between the stages).
+    for batch in [1, 4] {
+        let mut now = Instant::now();
+        let mut jobs = ImageJobs::default();
+        for _ in 0..3 {
+            let mut ready = now;
+            let end = now + Duration::from_millis(2500);
+            let mut prepared = 0;
+            let mut completed = 0;
+            for _ in 0..100 {
+                now += Duration::from_millis(25);
+                jobs.last_preview = Some(now);
+                if ready > now || jobs.defer_for_preview(ready, now, true).is_some() {
+                    continue;
+                }
+                if prepared < batch {
+                    assert!(jobs.can_run_at(false, now));
+                    prepared += 1;
+                    ready = now + Duration::from_millis(24);
+                } else {
+                    prepared = 0;
+                    ready = now + Duration::from_millis(40);
+                    if ready <= end {
+                        completed += batch;
+                    }
+                }
+            }
+            assert!(completed >= batch);
+            now += Duration::from_millis(2500);
+            jobs.last_preview = Some(now);
+        }
+    }
 }
 
 #[tauri::command]

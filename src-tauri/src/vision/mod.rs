@@ -27,31 +27,22 @@ pub(crate) fn throttle_model(live: &impl Fn() -> bool) -> Result<()> {
     wait_for_preview(live, true)
 }
 
-// Check the queue and the last completed preview in one critical section.
-// During sustained browsing keep a gap for UI work, but let the producer
-// and the inference worker make progress between requests.
+// Check and subscribe under one lock to avoid missing a preview completion.
+// The cancellation callback can take other locks, so always poll it outside.
 fn wait_for_preview(live: &impl Fn() -> bool, model: bool) -> Result<()> {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     let since = Instant::now();
     loop {
         ensure!(live(), "后台分析已停止");
-        // A continuously full preview queue must not prevent a producer
-        // from ever joining the fair two-slot decoder queue. This does
-        // not bypass the permit or its memory limit.
-        if since.elapsed() >= Duration::from_secs(1) {
+        let mut jobs = crate::IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(delay) = jobs.defer_for_preview(since, Instant::now(), model) else {
             return Ok(());
-        }
-        let jobs = crate::IMAGE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        let quiet = !model
-            || since.elapsed() >= Duration::from_millis(320)
-            || jobs
-                .last_preview
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(90));
-        if !jobs.preview_pending() && quiet {
-            return Ok(());
-        }
-        drop(jobs);
-        std::thread::sleep(Duration::from_millis(4));
+        };
+        drop(
+            crate::PREVIEWS_DRAINED
+                .wait_timeout(jobs, delay.min(crate::ImageJobs::CANCEL_POLL))
+                .unwrap_or_else(|e| e.into_inner()),
+        );
     }
 }
 

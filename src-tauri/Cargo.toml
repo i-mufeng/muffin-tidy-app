@@ -16,8 +16,8 @@ tauri-build = { version = "2.7.0", features = [] }
 crc32fast = "1.5"
 moxcms = "0.8.1"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
-tidy-core = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "120cef677c347f4d3478d35d7fa0e05334ec8e43" }
-tidy-catalog = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "120cef677c347f4d3478d35d7fa0e05334ec8e43" }
+tidy-core = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "37b34bfd690d3b0634087c2b94d0872129cd7c97" }
+tidy-catalog = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "37b34bfd690d3b0634087c2b94d0872129cd7c97" }
 tauri = { version = "2.12.0", features = [] }
 tauri-plugin-opener = "2.6.0"
 tauri-plugin-dialog = "2.8.0"
@@ -32,6 +32,7 @@ walkdir = "2.5.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "tiff", "bmp", "ico"] }
 jpeg-decoder = "0.3.2"
+jpeg-encoder = { version = "0.7.1", features = ["simd"] }
 rayon = "1.12.0"
 sha2 = "0.11.0"
 hex = "0.4.3"
@@ -45,7 +46,7 @@ http-range = "0.1.5"
 
 [dev-dependencies]
 filetime = "0.2.29"
-tidy-fixtures = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "120cef677c347f4d3478d35d7fa0e05334ec8e43" }
+tidy-fixtures = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "37b34bfd690d3b0634087c2b94d0872129cd7c97" }
 
 # Windows: WIC for HEIC / RAW decoding, Shell thumbnail for video first-frame
 [target.'cfg(windows)'.dependencies]

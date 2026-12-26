@@ -17,7 +17,7 @@ use std::{
 };
 use tidy_catalog::{analysis::Profile, decisions::Query, Catalog};
 
-fn seed(root: &Path, media: &Path, size: usize) -> Result<()> {
+fn seed(root: &Path, media: &Path, size: usize, shuffled: bool) -> Result<()> {
     let catalog = Catalog::create(root, media)?;
     let root_id = catalog.root_id().to_owned();
     drop(catalog);
@@ -28,30 +28,37 @@ fn seed(root: &Path, media: &Path, size: usize) -> Result<()> {
         "reason":"synthetic","embedding":[]});
     // 8 members per burst. Keep the production schema, indexes, query,
     // exposure transaction and scoring path, avoiding 100k file copies.
+    // The three multipliers are coprime with both supported sizes. The
+    // default still gives exactly the original, sequential P9 fixture.
+    let (asset, file, time) = if shuffled {
+        (7457, 2027, 3463)
+    } else {
+        (1, 1, 1)
+    };
     tx.execute(
         "CREATE TEMP TABLE samples AS
-        WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1<?)
-        SELECT printf('%032x',n) id,printf('%064x',n) sha,
-        datetime('2025-01-01','+'||((n/8)*20)||' seconds') taken FROM seq",
-        [size],
+        WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n+1<?1)
+        SELECT printf('%032x',n*?2%?1) id,printf('%032x',n*?3%?1) file,printf('%064x',n) sha,
+        datetime('2025-01-01','+'||((n*?4%?1/8)*20)||' seconds') taken FROM seq",
+        params![size, asset, file, time],
     )?;
-    tx.execute_batch("INSERT INTO files SELECT id,sha,1024 FROM samples;
+    tx.execute_batch("INSERT INTO files SELECT file,sha,1024 FROM samples;
         INSERT INTO imports(batch_id,source_ref,source_identity,source_verify,enumeration_state,state)
         VALUES('s','fixture','synthetic','verified','complete','complete');
         INSERT INTO import_items(item_id,batch_id,source_relpath,kind,bytes,source_verify,hidden,outcome,file_id)
-        SELECT id,'s',id||'.jpg','photo',1024,'verified',0,'copied',id FROM samples;
+        SELECT id,'s',id||'.jpg','photo',1024,'verified',0,'copied',file FROM samples;
         INSERT INTO assets SELECT id,1,'complete',taken,'synthetic',0 FROM samples;
-        INSERT INTO asset_versions SELECT id,1,sha,json_array(json_object('file_id',id,
+        INSERT INTO asset_versions SELECT id,1,sha,json_array(json_object('file_id',file,
             'meta',json_object('capture_time',taken,'source','Original'))),'complete',0 FROM samples;
-        INSERT INTO asset_members SELECT id,1,'photo',0,id,1,id||'.jpg','jpg','' FROM samples;
+        INSERT INTO asset_members SELECT id,1,'photo',0,file,1,id||'.jpg','jpg','' FROM samples;
         INSERT INTO decisions(asset_id,asset_rev,change_seq) SELECT id,1,0 FROM samples;")?;
     tx.execute(
-        "INSERT INTO locations SELECT id,?,id,id,'healthy','2025-01-01' FROM samples",
+        "INSERT INTO locations SELECT file,?,id,id,'healthy','2025-01-01' FROM samples",
         [root_id],
     )?;
     let p = Profile::default();
     tx.execute(
-        "INSERT INTO analysis_cache SELECT id,sha,?,?,?,NULL FROM samples",
+        "INSERT INTO analysis_cache SELECT file,sha,?,?,?,NULL FROM samples",
         params![p.model_id, p.preprocessing_rev, visual.to_string()],
     )?;
     tx.commit()?;
@@ -165,6 +172,10 @@ fn round(path: &Path, cache: &mut Cache, n: usize, busy: bool) -> Result<(Vec<Du
             .collect::<Result<Vec<_>>>();
         stop.store(true, Ordering::Release);
         let reads = worker.join().expect("benchmark worker")?;
+        ensure!(
+            !busy || continuous || reads > 0,
+            "no background cache reads during preview"
+        );
         Ok((result?, reads))
     })
 }
@@ -214,21 +225,20 @@ fn catalog_and_cache_scale() -> Result<()> {
     let store = temp.path().join("derived");
     fs::create_dir(&index)?;
     fs::create_dir(&media)?;
-    seed(&index, &media, n)?;
+    let shuffled = std::env::var("P9_SHUFFLE").is_ok_and(|s| s == "1");
+    seed(&index, &media, n, shuffled)?;
     let mut query = vec![];
     let mut passes = vec![];
     for pass in 0..3 {
         let start = Instant::now();
         let catalog = Catalog::open(&index, &media)?;
         let opened = start.elapsed();
+        let first = Query {
+            limit: 12,
+            ..Default::default()
+        };
         let start = Instant::now();
-        let page = catalog.vision_candidates(
-            &Query {
-                limit: 12,
-                ..Default::default()
-            },
-            &Profile::default(),
-        )?;
+        let page = catalog.vision_candidates(&first, &Profile::default())?;
         let queried = start.elapsed();
         ensure!(
             page.total == n / 8 && page.analyzed == n,
@@ -236,8 +246,47 @@ fn catalog_and_cache_scale() -> Result<()> {
             page.total,
             page.analyzed
         );
+        let start = Instant::now();
+        let initial = catalog.stats()?;
+        let stats_cold = start.elapsed();
+        let start = Instant::now();
+        let next = catalog.vision_candidates(
+            &Query {
+                offset: first.limit,
+                seq: Some(page.seq),
+                ..first.clone()
+            },
+            &Profile::default(),
+        )?;
+        let second = start.elapsed();
+        let start = Instant::now();
+        let refreshed = catalog.stats()?;
+        let stats_refresh = start.elapsed();
+        ensure!(
+            initial.assets == n as u64
+                && refreshed.assets == initial.assets
+                && refreshed.exposure_seq >= initial.exposure_seq
+                && refreshed.pending_changes,
+            "stale catalog counts after changing page"
+        );
+        let start = Instant::now();
+        let again = catalog.vision_candidates(&first, &Profile::default())?;
+        let revisit = start.elapsed();
+        ensure!(
+            next.total == page.total
+                && next.analyzed == n
+                && next.groups.len() == first.limit
+                && next
+                    .groups
+                    .iter()
+                    .all(|g| page.groups.iter().all(|p| p.group_id != g.group_id))
+                && serde_json::to_value(&again)? == serde_json::to_value(&page)?,
+            "candidate pages overlap or differ after revisiting"
+        );
         query.push(
             json!({"pass":pass,"open_ms":elapsed_ms(opened),"first_page_ms":elapsed_ms(queried),
+            "second_page_ms":elapsed_ms(second),"revisit_ms":elapsed_ms(revisit),
+            "initial_stats_ms":elapsed_ms(stats_cold),"refresh_stats_ms":elapsed_ms(stats_refresh),
             "groups":page.total,"assets":page.analyzed,"peak_rss_bytes":peak_rss()}),
         );
         let mut cache = Cache::open(&store, catalog.library_id(), catalog.epoch(), 0)?;
@@ -261,7 +310,7 @@ fn catalog_and_cache_scale() -> Result<()> {
     let previews = preview_latency(&temp.path().join("preview.jpg"), &mut cache, n)?;
     println!(
         "P9_SCALE {}",
-        json!({"assets":n,"query":query,"cache":passes,"preview":previews,
+        json!({"assets":n,"shuffled":shuffled,"query":query,"cache":passes,"preview":previews,
         "cache_bytes":cache_bytes,"peak_rss_bytes":peak_rss(),"peak_vram_bytes":null,
         "scope":"synthetic catalog, real queries and JPEG previews; generated vectors, no inference"})
     );
@@ -352,6 +401,7 @@ fn stream(
     let start = Instant::now();
     let initial_us = worker.micros;
     let mut processed = 0;
+    let mut completed_in_window = 0;
     let live = || !stop.load(Ordering::Acquire);
     thread::scope(|scope| -> Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -384,6 +434,9 @@ fn stream(
                 }
                 // Drain a batch already dispatched to keep the same worker for the next round.
                 processed += worker.infer(input, &|| true)?.len();
+                if live() {
+                    completed_in_window = processed;
+                }
             }
             Ok(())
         })();
@@ -392,8 +445,10 @@ fn stream(
         run
     })?;
     let elapsed = start.elapsed();
-    Ok(json!({"images":processed,"wall_ms":elapsed_ms(elapsed),
-        "images_s":processed as f64/elapsed.as_secs_f64(),"inference_us":worker.micros-initial_us}))
+    Ok(
+        json!({"images":processed,"images_before_stop":completed_in_window,"wall_ms":elapsed_ms(elapsed),
+        "images_s":processed as f64/elapsed.as_secs_f64(),"inference_us":worker.micros-initial_us}),
+    )
 }
 
 fn warm_idle(
@@ -434,6 +489,13 @@ fn compare(worker: &mut Worker, path: &Path, sha: &str, batch: usize) -> Result<
                 let load = task
                     .map(|t| t.join().expect("preview worker"))
                     .transpose()?;
+                if let Some(report) = &load {
+                    ensure!(
+                        report["images_before_stop"].as_u64().unwrap_or(0) >= batch as u64,
+                        "background pipeline did not complete one batch in preview round {}",
+                        i + 1
+                    );
+                }
                 Ok((samples?, load, elapsed_ms(drain.elapsed())))
             })?;
             samples.sort_unstable();
@@ -507,6 +569,10 @@ fn model_preview_load() -> Result<()> {
             let observed = measured_gpu(|| compare(&mut worker, &path, &sha, batch));
             stop.store(true, Ordering::Release);
             let count = other.join().expect("independent proxy worker")?;
+            ensure!(
+                count > 0,
+                "independent worker did not complete any inference"
+            );
             Ok(json!({"secondary_inferred":count,"preview":observed?}))
         })?;
         controlled_load = Some(result);

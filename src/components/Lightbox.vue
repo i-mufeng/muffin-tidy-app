@@ -157,7 +157,8 @@ async function ensureThumb(i: number, signal: AbortSignal) {
   const p = pathAt(i);
   if (!p || thumbByPath[p]) return;
   try {
-    const src = await queueThumb(p, signal, visible.value[i]?.revision);
+    const priority = i === store.focusedIndex ? "focus" : "normal";
+    const src = await queueThumb(p, signal, visible.value[i]?.revision, priority);
     if (!signal.aborted) thumbByPath[p] = src;
   } catch { /* Keep the placeholder. */ }
 }
@@ -271,7 +272,9 @@ watch(
     if (!open) return;
     // The focused thumbnail precedes neighboring tiles in the work queue.
     void ensureThumb(store.focusedIndex, controller.signal);
-    windowIndices.value.forEach((i) => { void ensureThumb(i, controller.signal); });
+    windowIndices.value.forEach((i) => {
+      if (i !== store.focusedIndex) void ensureThumb(i, controller.signal);
+    });
     const timer = setTimeout(() => {
       void ensureFull(store.focusedIndex, controller.signal);
     }, 100);

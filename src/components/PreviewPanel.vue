@@ -138,7 +138,7 @@ watch(file, (item, _previous, onCleanup) => {
   previewSrc.value = "";
   if (!path) return;
   const current = () => request === previewRequest && !controller.signal.aborted;
-  queueThumb(path, controller.signal, item.revision).then((src) => {
+  queueThumb(path, controller.signal, item.revision, "focus").then((src) => {
     if (current() && !fullReady) previewSrc.value = src;
   }).catch(() => {});
   const timer = setTimeout(() => {
