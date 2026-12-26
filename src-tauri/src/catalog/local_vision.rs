@@ -1,5 +1,6 @@
 //! Session-scoped offline candidate review. No access to publication operations.
 use super::*;
+mod preference;
 use crate::vision::{
     cache::{Cache, Hit, Key},
     encoder::Pack,
@@ -40,13 +41,50 @@ pub(super) fn purge(data: (PathBuf, String, String, i64)) -> Result<()> {
     Cache::clear(&root, &library, &epoch, generation)
 }
 
+// Keep semantic score evidence on this native session only. A review can
+// consume exactly the candidates visible in that projection, never UI scores.
+struct Projection {
+    seq: i64,
+    fence: i64,
+    snapshot: String,
+    scores: HashMap<String, Option<f64>>,
+}
 #[derive(Default)]
 pub(super) struct Config {
+    projected: HashMap<String, Projection>,
     loaded: Option<Arc<Pack>>,
     revision: String,
     cuda: bool,
 }
 impl Config {
+    pub(super) fn revision(&self) -> &str {
+        &self.revision
+    }
+    pub(super) fn clear_ranks(&mut self) {
+        self.projected.clear();
+    }
+    pub(super) fn ranks<'a>(
+        &'a self,
+        cat: &Catalog,
+        token: &str,
+        selected: &[Revision],
+    ) -> Result<(&'a str, &'a HashMap<String, Option<f64>>)> {
+        let evidence = self
+            .projected
+            .get(token)
+            .context("个人排序已失效，请重新初筛")?;
+        ensure!(
+            evidence.seq == cat.change_seq()?
+                && cat.analysis_generation()? == (false, evidence.fence)
+                && cat.preference_contract()?.is_some()
+                && evidence.scores.len() == selected.len()
+                && selected
+                    .iter()
+                    .all(|r| evidence.scores.contains_key(&r.asset_id)),
+            "个人排序或候选已变化，请重新初筛"
+        );
+        Ok((&evidence.snapshot, &evidence.scores))
+    }
     fn status(&self) -> Value {
         match &self.loaded {
             None => json!({"installed":false}),
@@ -76,15 +114,21 @@ fn configure(req: &Value) -> Result<Value> {
     let mut reg = state()?;
     reg.session(req)?;
     ensure!(reg.dir(req, "package")? == path, "目录已变化");
-    let config = &mut reg.current.as_mut().context("请重新打开图库")?.vision;
+    let session = reg.current.as_mut().context("请重新打开图库")?;
+    if !session.vision.projected.is_empty() {
+        review::invalidate(session, false)?;
+    }
+    let config = &mut session.vision;
     *config = Config {
         revision: id(),
         cuda: cuda && loaded.cuda,
         loaded: Some(Arc::new(loaded)),
+        projected: HashMap::new(),
     };
     Ok(config.status())
 }
 
+#[derive(Clone)]
 struct Job<'a> {
     req: &'a Value,
     progress: &'a Progress,
@@ -147,6 +191,36 @@ impl Job<'_> {
                 self.inspect(|c| c.finish_analysis(&task, frame.as_ref()))?;
             }
         }
+        Ok(())
+    }
+    fn remember(&self, group: &mut CandidateGroup) -> Result<()> {
+        let mut registry = state()?;
+        registry.session(self.req)?;
+        let s = registry.current.as_mut().context("会话已关闭")?;
+        ensure!(
+            self.progress.live()
+                && self.revision == s.vision.revision
+                && self.seq == s.catalog.change_seq()?
+                && s.catalog.analysis_generation()? == (false, self.fence),
+            "个人排序已过期"
+        );
+        let token = format!("personal:{}", id());
+        let scores = group
+            .members
+            .iter()
+            .filter(|m| group.candidates.contains(&m.asset.asset_id))
+            .map(|m| (m.asset.asset_id.clone(), m.score))
+            .collect();
+        let snapshot = std::mem::replace(&mut group.snapshot_id, token.clone());
+        s.vision.projected.insert(
+            token,
+            Projection {
+                seq: self.seq,
+                fence: self.fence,
+                snapshot,
+                scores,
+            },
+        );
         Ok(())
     }
     fn live(&self) -> bool {
@@ -333,6 +407,18 @@ impl Work<'_> {
         emit: &impl Fn(u64),
     ) -> Result<Value> {
         let mut results = vec![];
+        let personal = self.job.req["profile"] == "cpu"
+            && self.job.inspect(|c| c.preference_contract())?.is_some();
+        if personal {
+            let mut registry = state()?;
+            registry.session(self.job.req)?;
+            let s = registry.current.as_mut().context("会话已关闭")?;
+            // Discard old pages before this batch so its first tokens cannot
+            // be evicted by the last group in the same reply.
+            if s.vision.projected.len() + groups.len() > 2048 {
+                s.vision.clear_ranks();
+            }
+        }
         let mut done = 0;
         for group in &mut groups {
             ensure!(self.job.live(), "任务已停止");
@@ -344,11 +430,22 @@ impl Work<'_> {
                 .collect::<Vec<_>>();
             let mut backend = "rules";
             let mut note = "无需压缩或已手动指定";
-            if items.len() > 4 && group.priority < 4 {
+            if (items.len() > 4 && group.priority < 4) || (personal && items.len() >= 2) {
                 let n = items.len();
                 let inferred = self.group(&items, emit, done);
                 done += n;
                 match inferred {
+                    Ok(features)
+                        if personal
+                            && self
+                                .job
+                                .inspect(|c| c.preference_project(group, &features))? =>
+                    {
+                        backend = self.engine.lane.context(DeviceFailure)?.backend.name();
+                        note = "个人审美 · 同版语义模型";
+                        self.job.remember(group)?;
+                    }
+                    Ok(_) if personal => note = "未匹配语义契约或已手动指定，保留原候选",
                     Ok(features) if diversify(group, &features, Strategy::QualityPool) => {
                         backend = self.engine.lane.context(DeviceFailure)?.backend.name();
                         note = "技术与构图多样性";
@@ -387,6 +484,9 @@ pub(super) fn handle(
     progress: Option<Progress>,
     emit: impl Fn(u64),
 ) -> Result<Value> {
+    if action.starts_with("preference_") {
+        return preference::handle(req, action, progress, emit);
+    }
     if action == "vision_configure" {
         return configure(req);
     }
@@ -407,6 +507,9 @@ pub(super) fn handle(
         match action {
             "vision_status" => return Ok(s.vision.status()),
             "vision_disconnect" => {
+                if !s.vision.projected.is_empty() {
+                    review::invalidate(s, false)?;
+                }
                 s.vision = Config::default();
                 return Ok(s.vision.status());
             }

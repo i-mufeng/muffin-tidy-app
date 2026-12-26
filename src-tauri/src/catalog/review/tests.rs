@@ -140,22 +140,34 @@ fn synthetic_pilot_real_derivatives_and_replays() -> Result<()> {
     assert!(confirm(&preview(None, false)?).is_err());
     let accepted = call("review_verify_pilot", json!({"amount_micro":840}))?;
     assert_eq!(accepted["can_send"], true);
+    super::super::analysis::handle(
+        &json!({"action":"analyze","session":session,
+        "operation_id":id(),"profile":"cpu","query":{"filter":"all"}}),
+        "analyze",
+        |_| {},
+    )?;
     let p = preview(None, false)?;
     confirm(&p)?;
     let answer = call("review_advance", advance(&p))?;
     assert_eq!(answer["used_calls"], 4);
     assert_eq!(answer["jobs"][0]["state"], "ranked", "{answer}");
+    assert_eq!(answer["jobs"][0]["fusion"]["reason"], "shadow");
+    assert_eq!(answer["jobs"][0]["fusion"]["cloud"], "A");
     let cached = preview(None, false)?;
     assert_eq!(cached["calls"], 0);
     assert_eq!(cached["groups"][0]["mode"], "cache_only");
     let read = confirm(&cached)?;
     assert_eq!(read["jobs"][0]["result"], answer["jobs"][0]["result"]);
     assert_eq!(read["jobs"][0]["labels"], answer["jobs"][0]["labels"]);
+    assert_eq!(read["jobs"][0]["fusion"], answer["jobs"][0]["fusion"]);
     assert!(call("review_advance", advance(&cached)).is_err());
     // A new provider fingerprint invalidates an otherwise live cache hit.
     with_session(&json!({"session":session}), |s| {
         let db = Store::open(&s.catalog)?;
         db.observe(deepseek::MODEL, Some("next-build"))?;
+        db.observe(deepseek::MODEL, None)?;
+        let stale = status(s)?;
+        assert!(stale["jobs"][0]["result"].is_null() && stale["jobs"][0]["fusion"].is_null());
         Ok(())
     })?;
     assert_eq!(preview(None, false)?["calls"], 1);

@@ -7,7 +7,7 @@
     <small class="lib-muted">首次计算请先在上方「设置对照模型包」选包。固定同一批标注和分组，只生成一次。以后无需模型包即可读回。</small>
     <p v-if="error" class="lib-warning" role="alert">{{ error }}</p>
     <template v-if="result">
-      <p>语义组 {{ result.semantic_groups }} · 回退 {{ result.fallback_groups }} · {{ result.current_active ? "冻结时已启用个人排序" : "冻结时沿用规则" }}</p>
+      <p>语义组 {{ result.semantic_groups }} · 回退 {{ result.fallback_groups }} · {{ result.current_active ? "冻结时已启用旧版偏好" : "冻结时沿用规则" }}</p>
       <div class="report">
         <table>
           <thead><tr><th>路径</th><th>入围前四</th><th>压缩组入围</th><th>必留漏选</th><th>条件命中</th><th>端到端</th></tr></thead>
@@ -35,7 +35,7 @@ const lib = useCatalogStore();
 const { result, error, running, completed, start, clear } = useVisionJob<Comparison>();
 watch(running, active => { comparing.value = active; }, { flush: "sync" });
 onBeforeUnmount(() => { if (running.value) comparing.value = false; });
-const arms = [["固定规则", "baseline"], ["冻结时排序", "current"], ["前半技术池", "quality_pool"], ["末位探索", "explore_last"]] as const;
+const arms = [["固定规则", "baseline"], ["旧版或固定规则（不含个人审美）", "current"], ["前半技术池", "quality_pool"], ["末位探索", "explore_last"]] as const;
 const metrics = ["hit_at_four","compressed_hit_at_four","required_miss_rate","conditional_top1","end_to_end_top1"] as const;
 function rate(r: Rate) {
   return r.hits + "/" + r.total + " · " + (r.event_mean == null ? "—" : (r.event_mean*100).toFixed(1)+"%");

@@ -209,6 +209,9 @@ fn offline_trial_requires_all_previews_and_freezes_a_real_cpu_report() -> Result
         req["action"] = json!(action);
         req["session"] = session.clone();
         req["operation_id"] = json!(id());
+        if action.starts_with("preference_") {
+            return local_vision::handle(&req, action, Progress::pending_publish(&req)?, |_| {});
+        }
         analysis::handle(&req, action, |_| {})
     };
     let trial = run(
@@ -232,6 +235,40 @@ fn offline_trial_requires_all_previews_and_freezes_a_real_cpu_report() -> Result
             .as_str()
             .is_some_and(|s| s.starts_with("data:image/jpeg")));
     }
+    // Change bytes in place without changing the identity, length, or mtime.
+    // Some removable volumes do not have a separate change timestamp.
+    let crop = json!({"action":"analysis_crop","session":session,"trial_id":trial["trial_id"],
+        "group_id":group["group_id"],"x":0.5,"y":0.5,"zoom":1,
+        "asset_id":members[0]["asset_id"],"asset_rev":members[0]["asset_rev"]});
+    let path = preview_path(&*state()?, &crop)?;
+    let mtime = filetime::FileTime::from_last_modification_time(&fs::metadata(&path)?);
+    let original = fs::read(&path)?;
+    let mut altered = original.clone();
+    let index = altered.len() - 12;
+    altered[index] ^= 1;
+    let overwrite = |bytes: &[u8]| -> Result<()> {
+        fs::write(&path, bytes)?;
+        filetime::set_file_mtime(&path, mtime)?;
+        let meta = fs::metadata(&path)?;
+        assert_eq!(meta.len(), original.len() as u64);
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&meta),
+            mtime
+        );
+        Ok(())
+    };
+    overwrite(&altered)?;
+    assert!(run("analysis_crop", crop.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("摘要"));
+    assert!(run("trial_choice", choice.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("摘要"));
+    overwrite(&original)?;
+    // Volumes with a separate change timestamp require another preview.
+    run("analysis_crop", crop)?;
     let sealed = run("trial_choice", choice)?;
     assert_eq!(sealed["state"], "sealed");
     let req = json!({"trial_id":trial["trial_id"]});
@@ -245,8 +282,66 @@ fn offline_trial_requires_all_previews_and_freezes_a_real_cpu_report() -> Result
         .as_str()
         .unwrap()
         .is_empty());
-    let after = state()?.call(page)?;
+    let after = state()?.call(page.clone())?;
     assert_eq!(before["items"], after["items"]);
     assert_eq!(after["seq"], result["seq"]);
+
+    let status = run("preference_status", json!({}))?;
+    assert_eq!(status["source"], "fixed");
+    assert_eq!(status["dev_groups"], 1);
+    assert_eq!(status["training"]["need_pairs"], 100);
+    let fit = json!({"seq":status["seq"],"branch":"technical"});
+    overwrite(&altered)?;
+    assert!(run("preference_fit", fit.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("摘要"));
+    overwrite(&original)?;
+    assert!(run("preference_fit", fit.clone())
+        .unwrap_err()
+        .to_string()
+        .contains("训练样本"));
+    assert!(run(
+        "preference_fit",
+        json!({"seq":status["seq"],"branch":"semantic","revision":null})
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("离线语义包"));
+    assert!(run(
+        "preference_test",
+        json!({"seq":status["seq"],"real_events":false})
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("确认"));
+    let mut cancel = fit;
+    let op = id();
+    cancel["action"] = json!("preference_fit");
+    cancel["operation_id"] = json!(op);
+    cancel["session"] = session.clone();
+    let progress = Progress::pending_publish(&cancel)?.context("未登记")?;
+    catalog_cancel(session.as_str().unwrap().into(), op, None).map_err(anyhow::Error::msg)?;
+    assert!(!progress.live());
+    assert!(
+        local_vision::handle(&cancel, "preference_fit", Some(progress), |_| panic!(
+            "cancelled"
+        ))
+        .is_err()
+    );
+    assert_eq!(run("preference_status", json!({}))?, status);
+
+    let mut change = members[0].clone();
+    change["action"] = json!("select");
+    let decision = state()?.call(
+        json!({"action":"decide","session":session,"operation_id":id(),"changes":[change]}),
+    )?;
+    assert_eq!(decision["results"][0]["applied"], true);
+    let chosen = state()?.call(page.clone())?;
+    let forgotten = run("preference_forget", json!({"seq":chosen["seq"]}))?;
+    assert_eq!(forgotten["dev_groups"], 0);
+    assert_eq!(run("trial_list", json!({}))?[0]["state"], "withdrawn");
+    assert_eq!(state()?.call(page)?["items"], chosen["items"]);
+    assert_eq!(fs::read(path)?, original);
     Ok(())
 }

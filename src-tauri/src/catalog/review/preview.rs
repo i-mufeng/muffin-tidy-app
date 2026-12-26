@@ -28,9 +28,15 @@ pub(super) struct Item {
     frames: Vec<Frame>,
     selection_no: Option<usize>,
     pub local_rank: Option<usize>,
+    local_score: Option<f64>,
 }
 impl Item {
-    fn resolve(cat: &Catalog, row: &Revision, number: usize, rank: Option<usize>) -> Result<Self> {
+    fn resolve(
+        cat: &Catalog,
+        row: &Revision,
+        number: usize,
+        rank: Option<(usize, f64)>,
+    ) -> Result<Self> {
         let frozen = cat.review_freeze(row)?;
         let owner = cat.asset(&row.asset_id)?;
         let mut files = Vec::new();
@@ -68,7 +74,8 @@ impl Item {
             files,
             name,
             selection_no: Some(number),
-            local_rank: rank,
+            local_rank: rank.map(|r| r.0),
+            local_score: rank.map(|r| r.1),
         })
     }
 }
@@ -180,7 +187,7 @@ impl Slot {
     pub fn labels(&self) -> Vec<Value> {
         self.items.iter().enumerate().map(|(i,item)|{
             let frames=item.frames.iter().map(|f|json!({"slot":f.slot,"pts_100ns":f.pts_100ns})).collect::<Vec<_>>();
-            json!({"label":LABELS[i],"name":item.name,"selection_no":item.selection_no,"local_rank":item.local_rank,
+            json!({"label":LABELS[i],"name":item.name,"selection_no":item.selection_no,"local_rank":item.local_rank,"local_score":item.local_score,
                 "asset_id":item.frozen.as_ref().map(|f|&f.revision.asset_id),"frames":frames})
         }).collect()
     }
@@ -244,6 +251,7 @@ fn pilot_items(kind: &str, trial: &Trial) -> Result<Vec<Item>> {
             name: format!("合成样本 {}", i + 1),
             selection_no: None,
             local_rank: None,
+            local_score: None,
         })
         .collect())
 }
@@ -325,6 +333,50 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                             && unique.insert((&f.asset_id, f.slot))),
                     "附帧范围不符或重复"
                 );
+                // Neither the click order nor the order of protected shortlist
+                // slots is the local ranking. Read scores before label shuffle.
+                let analysis_profile = if profile == "cpu_fallback" {
+                    tidy_catalog::analysis::Profile::default()
+                } else {
+                    super::super::analysis::backend(req)?.1
+                };
+                let key = group.snapshot_id.as_deref().unwrap_or_default();
+                let (anchor, scores) = if key.starts_with("personal:") {
+                    ensure!(profile == "cpu", "请用原始分析配置重新初筛");
+                    let (anchor, scores) = s.vision.ranks(c, key, &group.selected)?;
+                    (anchor, Some(scores))
+                } else {
+                    (key, None)
+                };
+                let scope = if !anchor.is_empty() {
+                    vec![c.vision_swap(&query, &analysis_profile, anchor, &group.selected)?]
+                } else {
+                    c.vision_selection(&query, &analysis_profile, &group.selected)?
+                };
+                let mut ranked = scope
+                    .into_iter()
+                    .flat_map(|g| g.members)
+                    .filter(|m| {
+                        group
+                            .selected
+                            .iter()
+                            .any(|r| r.asset_id == m.asset.asset_id)
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(scores) = scores {
+                    for member in &mut ranked {
+                        member.score = *scores
+                            .get(&member.asset.asset_id)
+                            .context("初筛候选已变化")?;
+                    }
+                }
+                ranked.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.asset.capture_time.cmp(&b.asset.capture_time))
+                        .then_with(|| a.asset.asset_id.cmp(&b.asset.asset_id))
+                });
                 let mut items = vec![];
                 for (i, r) in group.selected.iter().enumerate() {
                     ensure!(
@@ -332,8 +384,17 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                         "仅允许当前筛选中不重复的成员"
                     );
                     items.push(
-                        Item::resolve(c, r, i + 1, group.snapshot_id.as_ref().map(|_| i + 1))
-                            .with_context(|| format!("第 {} 组无法预演", index + 1))?,
+                        Item::resolve(
+                            c,
+                            r,
+                            i + 1,
+                            ranked
+                                .iter()
+                                .enumerate()
+                                .find(|(_, m)| m.asset.asset_id == r.asset_id)
+                                .and_then(|(n, m)| m.score.map(|score| (n + 1, score))),
+                        )
+                        .with_context(|| format!("第 {} 组无法预演", index + 1))?,
                     );
                 }
                 items.sort_by(|a, b| {
@@ -351,7 +412,15 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
                 });
             }
         }
-        Ok(((status.generation, c.analysis_generation()?), scope, trial))
+        Ok((
+            (
+                status.generation,
+                c.analysis_generation()?,
+                s.vision.revision().to_owned(),
+            ),
+            scope,
+            trial,
+        ))
     })?;
     let mut bytes = 0;
     for (index, group) in prepared.iter_mut().enumerate() {
@@ -512,7 +581,11 @@ pub(super) fn create(req: &Value, gate: Arc<Gate>) -> Result<Value> {
             live()
                 && s.review.page.is_none()
                 && c.change_seq()? == seq
-                && (c.review_status(at)?.generation, c.analysis_generation()?) == snapshot,
+                && (
+                    c.review_status(at)?.generation,
+                    c.analysis_generation()?,
+                    s.vision.revision().to_owned()
+                ) == snapshot,
             "预演已失效，请重新选择"
         );
         let plan = if pilot.is_some() {

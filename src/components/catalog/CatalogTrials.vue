@@ -34,9 +34,13 @@
           </label>
           <label><input v-model="motion" type="checkbox" :disabled="lib.busy || split === 'train'">动态盲评（封面及两个瞬间）</label>
           <small v-if="motion" class="lib-muted">每组至少两项完整动态照片，逐项查看封面和约 25%、75% 的两个瞬间。只封存动态偏好，不会用于静态训练或发送图片。</small>
-          <p class="lib-warning">同源事件共用一个用途，冻结后不能转用，撤回也不会释放。训练每组仅两张。开发集可看报告，测试集只封存。</p>
+          <p class="lib-warning">同源事件共用一个用途，冻结后不能转用，撤回也不会释放。训练每组仅两张。开发集可看报告，静态测试集只供一次最终评估。</p>
           <div><button class="lib-primary" :disabled="lib.busy || !total || invalid"
             @click="freeze">冻结范围并开始</button></div>
+        </div>
+        <div class="lib-row">
+          <span class="lib-muted">训练对与开发集封存后，可在「个人审美」查看样本缺口，训练本机候选。</span>
+          <button class="lib-tail" :disabled="lib.busy || comparing" @click="lib.panel = 'personal'">查看训练条件</button>
         </div>
         <h2>已冻结试验</h2>
         <div v-if="trials.some(t => t.split === 'dev' && t.state === 'consumed')" class="lib-box lib-stack">

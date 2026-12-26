@@ -35,9 +35,13 @@ export interface ReviewPlan {
 export interface ReviewResult {
   order?: string[]; evidence?: { id: string; view: "cover" | "f1" | "f2"; tags: string[] }[]; reason?: string;
 }
+export interface Fusion {
+  local: string | null; cloud: string | null; fused: string | null; disagreement: boolean;
+  reason: string; order: string[]; scores: number[];
+}
 export interface ReviewJob {
   plan_id: string; request_id: string; version: number; state: string; number: number;
-  amount_micro: number; note?: string; result?: ReviewResult | null;
+  amount_micro: number; note?: string; result?: ReviewResult | null; fusion?: Fusion | null;
   charge_state?: string | null; budget_day?: string | null;
   scope?: ReviewScope; expires_at?: number; input_tokens?: number; output_tokens?: number;
   labels?: { label: string; name: string; selection_no?: number; local_rank?: number; frames?: FrameTime[] }[];

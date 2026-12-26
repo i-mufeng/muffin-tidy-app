@@ -100,7 +100,13 @@ impl Progress {
     fn pending_publish(req: &Value) -> Result<Option<Self>> {
         if matches!(
             req["action"].as_str(),
-            Some("publish_advance" | "trial_comparison" | "vision_analyze")
+            Some(
+                "publish_advance"
+                    | "trial_comparison"
+                    | "vision_analyze"
+                    | "preference_fit"
+                    | "preference_test"
+            )
         ) {
             return Ok(Some(Self::begin(
                 field(req, "session")?,
@@ -599,6 +605,9 @@ fn dispatch(
     };
     match field(&req, "action")? {
         name if name.starts_with("review_") => review::handle(&req, name, gate),
+        name if name.starts_with("preference_") => {
+            local_vision::handle(&req, name, pending, notify)
+        }
         name @ ("vision_status" | "vision_disconnect" | "vision_configure" | "vision_analyze"
         | "trial_comparison") => local_vision::handle(&req, name, pending, notify),
         name @ ("analyze" | "analysis_edit" | "analysis_train" | "suggestions"

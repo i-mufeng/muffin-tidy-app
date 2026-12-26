@@ -76,8 +76,40 @@ pub(super) struct BlindPreviews {
 }
 mod motion_blind;
 enum Viewed {
-    Cover(String),
+    Cover(StaticSource, String),
     Motion(motion_blind::Inputs),
+}
+
+/// Resolve identities with the catalog held. Hash the open handle only after
+/// releasing the registry, and retain it through decoding or vote commit.
+#[derive(Clone, PartialEq, Eq)]
+struct StaticSource {
+    path: PathBuf,
+    digest: String,
+    bytes: u64,
+}
+impl StaticSource {
+    fn resolve(cat: &Catalog, asset_id: &str, asset_rev: i64) -> Result<Self> {
+        let asset = cat.asset(asset_id)?;
+        ensure!(
+            asset.asset_rev == asset_rev && asset.state == "complete",
+            "静态主图版本已变化"
+        );
+        let member = asset
+            .members
+            .iter()
+            .find(|m| matches!(m.role.as_str(), "photo" | "still" | "embedded" | "raw"))
+            .context("缺少静态主图")?;
+        Ok(Self {
+            path: cat.file_path(&member.file_id)?,
+            digest: cat.file_digest(&member.file_id)?,
+            bytes: member.bytes.try_into()?,
+        })
+    }
+
+    fn lock(&self) -> Result<std::fs::File> {
+        crate::vision::verified_live(&self.path, &self.digest, self.bytes, &|| true)
+    }
 }
 struct PreviewGroup {
     group: (String, String),
@@ -117,6 +149,7 @@ impl BlindPreviews {
 fn choose(req: &Value) -> Result<Value> {
     let registry = state()?;
     let mut dynamic = vec![];
+    let mut covers = vec![];
     registry.session(req)?;
     let choice: TrialChoice = value(req, "choice")?;
     let session = registry.current.as_ref().context("图库已关闭")?;
@@ -144,30 +177,31 @@ fn choose(req: &Value) -> Result<Value> {
                 .get(&r.asset_id)
                 .context("请先查看全组原片")?;
             ensure!(*version == r.asset_rev, "预览版本无效");
-            let stamp = match (trial.motion, stamp) {
-                (false, Viewed::Cover(s)) => s,
+            match (trial.motion, stamp) {
+                (false, Viewed::Cover(source, s)) => covers.push((r, source.clone(), s.clone())),
                 (true, Viewed::Motion(input)) => {
                     dynamic.push((r, input.clone()));
-                    continue;
                 }
                 _ => bail!("请核对全组盲评所需的全部画面"),
-            };
-            let path = preview_path(
-                &registry,
-                &json!({"action":"analysis_crop", "session":session.token,
-                "asset_id":r.asset_id, "asset_rev":r.asset_rev}),
-            )?;
-            ensure!(
-                *version == r.asset_rev && *stamp == crate::scanner::revision(&path, None)?,
-                "预览已失效，请重新查看全组原片"
-            );
+            }
         }
     }
-    let _held;
-    let mut registry = if dynamic.is_empty() {
+    let (_held, _held_covers);
+    let mut registry = if dynamic.is_empty() && covers.is_empty() {
         registry
     } else {
         drop(registry);
+        _held_covers = covers
+            .iter()
+            .map(|(_, source, stamp)| {
+                let guard = source.lock()?;
+                ensure!(
+                    crate::scanner::revision(&source.path, None)? == *stamp,
+                    "预览已失效，请重新查看全组原片"
+                );
+                Ok(guard)
+            })
+            .collect::<Result<Vec<_>>>()?;
         _held = dynamic
             .iter()
             .map(|(_, i)| i.lock())
@@ -176,6 +210,12 @@ fn choose(req: &Value) -> Result<Value> {
     };
     registry.session(req)?;
     let session = registry.current.as_mut().context("图库已关闭")?;
+    for (r, source, _) in covers {
+        ensure!(
+            StaticSource::resolve(&session.catalog, &r.asset_id, r.asset_rev)? == source,
+            "静态原件已变化"
+        );
+    }
     for (r, i) in dynamic {
         ensure!(
             motion_blind::Inputs::resolve(&session.catalog, &r)? == i,
@@ -196,7 +236,21 @@ fn crop(req: &Value) -> Result<Value> {
         "比较范围无效"
     );
     let _permit = ImagePermit::acquire();
-    let path = preview_path(&*state()?, req)?;
+    let source = if req.get("trial_id").is_some() {
+        let reg = state()?;
+        Some(StaticSource::resolve(
+            &reg.session(req)?.catalog,
+            field(req, "asset_id")?,
+            value(req, "asset_rev")?,
+        )?)
+    } else {
+        None
+    };
+    let _held = source.as_ref().map(StaticSource::lock).transpose()?;
+    let path = match source.as_ref() {
+        Some(s) => s.path.clone(),
+        None => preview_path(&*state()?, req)?,
+    };
     let rev = crate::scanner::revision(&path, None)?;
     let limit = if req.get("trial_id").is_some() {
         ensure!(zoom == 1.0, "完整组盲评必须查看整张照片");
@@ -222,15 +276,22 @@ fn crop(req: &Value) -> Result<Value> {
         preview_path(&*state()?, req)? == path && crate::scanner::revision(&path, None)? == rev,
         "原件已变化，请重新加载"
     );
-    if req.get("trial_id").is_some() {
+    if let Some(source) = source {
         let mut registry = state()?;
-        registry.session(req)?;
+        ensure!(
+            StaticSource::resolve(
+                &registry.session(req)?.catalog,
+                field(req, "asset_id")?,
+                value(req, "asset_rev")?
+            )? == source,
+            "静态原件已变化"
+        );
         registry
             .current
             .as_mut()
             .context("图库已关闭")?
             .blind
-            .remember(req, Viewed::Cover(rev))?;
+            .remember(req, Viewed::Cover(source, rev))?;
     }
     Ok(Value::String(base64_jpeg(bytes)))
 }
@@ -338,13 +399,14 @@ pub(super) fn handle(req: &Value, action: &str, emit: impl Fn(u64)) -> Result<Va
     }
     let (mut name, mut profile) = backend(req)?;
     if action == "analysis_train" {
-        return update(req, |cat| {
-            Ok(to_value(cat.train_analysis(
-                op()?,
-                value(req, "seq")?,
-                &profile,
-            )?)?)
-        });
+        let mut registry = state()?;
+        registry.session(req)?;
+        let session = registry.current.as_mut().context("图库已关闭")?;
+        let result = session
+            .catalog
+            .train_analysis(op()?, value(req, "seq")?, &profile)?;
+        review::invalidate(session, false)?;
+        return Ok(to_value(result)?);
     }
     let query: Query = value(req, "query")?;
     if action == "vision_selection" {
@@ -436,7 +498,14 @@ fn late_preview_after_skipping_does_not_discard_the_next_group() -> Result<()> {
     for (g, a) in [("current", "1"), ("previous", "2"), ("current", "3")] {
         cache.remember(
             &json!({"trial_id":"t","group_id":g,"asset_id":a,"asset_rev":1}),
-            Viewed::Cover(id()),
+            Viewed::Cover(
+                StaticSource {
+                    path: "test.jpg".into(),
+                    digest: id(),
+                    bytes: 1,
+                },
+                id(),
+            ),
         )?;
     }
     assert_eq!(cache.groups.front().unwrap().revisions.len(), 2);

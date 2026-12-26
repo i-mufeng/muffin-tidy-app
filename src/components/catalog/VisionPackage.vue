@@ -1,6 +1,6 @@
 <template>
   <div class="lib-row">
-    <button :aria-expanded="opened" :disabled="lib.busy" @click="toggle">{{ label }}</button>
+    <button :aria-expanded="opened" :disabled="lib.busy || running" @click="toggle">{{ label }}</button>
     <span class="lib-muted">可选 · DINOv2 Small · 离线</span>
     <span v-if="config?.installed" class="lib-tail">ORT {{ config.ort }} · {{ config.cuda ? "优先 CUDA" : "CPU" }}</span>
   </div>

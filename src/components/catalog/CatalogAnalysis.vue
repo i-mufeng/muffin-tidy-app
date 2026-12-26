@@ -63,8 +63,12 @@
         <span class="lib-muted">{{ count ? "使用跨页勾选的 " + count + " 项" : "使用当前页候选" }} · 可为动态照片单独选帧，先在本机核对图片与费用，逐组手动发送</span>
       </div>
       <details v-if="evaluation" class="lib-box">
-        <summary>偏好与盲评 · {{ evaluation.active ? "已启用个性化排序" : "使用规则排序" }}</summary>
+        <summary>偏好与盲评 · {{ evaluation.personal_active ? "已启用个人审美" : evaluation.active ? "已启用个性化排序" : "使用规则排序" }}</summary>
         <div class="lib-stack experiment">
+          <div class="lib-row">
+            <span v-if="evaluation.personal_active" class="lib-warning">本库已启用个人审美。训练旧版不会切换，启用旧版或回滚全部模型会停用个人审美。</span>
+            <button :disabled="lib.busy" @click="lib.panel = 'personal'">查看个人审美与评估</button>
+          </div>
           <dl class="lib-metrics">
             <div><dt>全库偏好</dt><dd>{{ evaluation.preferences }} 对</dd></div>
             <div><dt>比较用时</dt><dd>{{ (evaluation.elapsed_ms / 1000).toFixed(1) }} 秒</dd></div>
@@ -86,9 +90,14 @@
           <div class="lib-row">
             <button :disabled="lib.busy || result?.paused || !evaluation.preferences" @click="train">训练并评估</button>
             <button :disabled="lib.busy || !evaluation.eligible || evaluation.active || !evaluation.candidate_id"
-              @click="edit('activate', [], evaluation.candidate_id)">启用个性化排序</button>
-            <button :disabled="lib.busy || !(evaluation.has_models || evaluation.candidate_id)" @click="edit('rollback', [])">回滚全部模型</button>
-            <button class="lib-tail" :disabled="lib.busy" @click="clearing = true">清除分析缓存…</button>
+              @click="legacy('activate')">启用个性化排序</button>
+            <button :disabled="lib.busy || !(evaluation.personal_active || evaluation.has_models || evaluation.candidate_id)" @click="legacy('rollback')">回滚全部模型</button>
+            <button class="lib-tail" :disabled="lib.busy" @click="switching = undefined; clearing = true">清除分析缓存…</button>
+          </div>
+          <div v-if="switching && evaluation.personal_active" class="lib-row lib-warning">
+            当前个人审美将停用。{{ switching === "activate" ? "切换为旧版偏好排序。" : "所有排序恢复为固定规则。" }}
+            <button :disabled="lib.busy" @click="switching = undefined">取消切换</button>
+            <button :disabled="lib.busy" @click="legacy(switching, true)">确认切换排序</button>
           </div>
           <div v-if="clearing" class="lib-row lib-warning">
             清除本图库所有模型、常规特征、离线 AI 向量和复评缓存，保留费用、偏好、人工分组、反馈与原决定。解码失败的项目可重新分析。
@@ -197,7 +206,7 @@ import CatalogPhoto from "./CatalogPhoto.vue";
 interface Evaluation {
   preferences: number; elapsed_ms: number; false_matches: number; missed_matches: number;
   training_events: number; held_out_events: number; comparisons: number; baseline_hits: number; model_hits: number;
-  eligible: boolean; active: boolean; has_models: boolean; candidate_id: string | null;
+  eligible: boolean; active: boolean; personal_active: boolean; has_models: boolean; candidate_id: string | null;
 }
 const backends = { cpu: "CPU", gpu: "GPU", cpu_fallback: "GPU 不可用，已切回 CPU" };
 interface Suggestions {
@@ -212,6 +221,7 @@ const result = shallowRef<Suggestions>();
 const evaluation = computed(() => result.value?.evaluation);
 const blind = ref(false);
 const clearing = ref(false);
+const switching = ref<"activate" | "rollback">();
 const offset = ref(0);
 const chosen = ref(new Map<string, Asset>());
 const count = computed(() => chosen.value.size);
@@ -347,6 +357,7 @@ async function read(start: number, data?: Suggestions) {
     swaps.value.clear();
     compact.value.clear();
   }
+  switching.value = undefined;
   result.value = next;
   offset.value = start;
   await lib.refreshStats();
@@ -398,6 +409,16 @@ function edit(action: string, assets = [...chosen.value.values()], choice?: stri
     if (action === "prefer" || action === "blind_prefer") lib.notice = "已记录偏好，原筛选决定保持不变。";
     if (action === "false_match" || action === "missed_match") lib.notice = "已记录反馈，分组保持不变。";
   });
+}
+function legacy(action: "activate" | "rollback", confirmed = false) {
+  if (lib.busy || !evaluation.value) return;
+  if (evaluation.value.personal_active && !confirmed) {
+    clearing.value = false;
+    switching.value = action;
+    return;
+  }
+  switching.value = undefined;
+  return edit(action, [], action === "activate" ? evaluation.value.candidate_id : undefined);
 }
 function train() {
   return lib.run("本地评估偏好", async () => {

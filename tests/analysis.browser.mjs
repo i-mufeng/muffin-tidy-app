@@ -109,7 +109,15 @@ try {
         }
         const groups = suggestions(r).groups.map(g => {
           const preferred = r.preferred[g.snapshot_id];
-          return preferred ? prefer(g, preferred) : g;
+          const view = preferred ? prefer(g, preferred) : g;
+          // A technical slot precedes the model's first choice in the
+          // shortlist, even though the model ranks this one higher.
+          if (view.members.length > 2) {
+            view.members = [view.members[2], view.members[0], view.members[1], ...view.members.slice(3)];
+            view.members[0].selection = "个人首选";
+            view.members[2].selection = "手动固定";
+          }
+          return view;
         });
         return { seq, computed:5, hits:0, retries:2, groups:groups.map(group =>
           ({ group, backend:"cpu", note:"测试后端回退" })) };
@@ -150,6 +158,7 @@ try {
         } else if (action === "activate") {
           if (choice !== stats.candidate_id || !stats.eligible) throw new Error("未评估");
           stats.active = true;
+          stats.personal_active = false;
         } else {
           if (revisions.some(a => a.decision_rev !== 2 || a.asset_rev !== 1)) throw new Error("错误修订");
           if (action.endsWith("prefer")) {
@@ -164,6 +173,7 @@ try {
       if (r.action === "analysis_train") {
         if (r.seq !== seq || !r.operation_id) throw new Error("训练版本错误");
         stats.eligible = true;
+        stats.personal_active = true;
         stats.candidate_id = "trial-1";
         return { ...stats };
       }
@@ -240,7 +250,7 @@ try {
   assert.deepEqual(full.snapshots, [swap.snapshot_id]);
   assert.deepEqual(full.preferred, { [swap.snapshot_id]:swap.selected });
   await review.getByText("第 13 组", { exact: true }).waitFor();
-  assert.deepEqual(await review.locator("article .lib-text").allTextContents(), ["17.jpg","13.jpg","14.jpg","15.jpg"]);
+  assert.deepEqual(await review.locator("article .lib-text").allTextContents(), ["17.jpg","14.jpg","15.jpg","13.jpg"]);
   await click("查看完整组");
   assert.equal(await review.locator("article .lib-text").count(), 5);
   await click("只看入围");
@@ -296,6 +306,10 @@ try {
   await page.locator("#catalog-analysis summary").click();
   assert.ok(await btn("启用个性化排序").isDisabled());
   await run("训练并评估"); await run("启用个性化排序");
+  await page.getByText(/当前个人审美将停用/).waitFor();
+  await run("取消切换");
+  assert.equal((await log("analysis_edit")).filter(r=>r.edit.action==="activate").length,0);
+  await run("启用个性化排序");await run("确认切换排序");
   await page.getByText(/已启用个性化排序/).waitFor();
   await run("回滚全部模型");
   await click("清除分析缓存…"); await run("确认清除");

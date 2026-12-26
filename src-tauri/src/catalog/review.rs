@@ -101,6 +101,7 @@ pub(crate) fn webview_gone() {
     }
 }
 pub(super) fn invalidate(s: &mut Session, erase: bool) -> Result<()> {
+    s.vision.clear_ranks();
     retire(s)?;
     s.review.visible.clear();
     s.review.paired_orders.clear();
@@ -191,6 +192,37 @@ fn reason(code: &str) -> &'static str {
         _ => "本次授权不可用，请重新核对",
     }
 }
+// Record.verdict already uses the shuffled display labels, for both a
+// cache hit and a new delivery. Mapping it a second time swaps the subjects.
+fn opinions(v: &Visible) -> Option<tidy_catalog::analysis::fusion::Advice> {
+    if !(2..=4).contains(&v.labels.len()) || v.record.masks.iter().any(|&m| m != 0) {
+        return None;
+    }
+    let mut local = vec![];
+    let mut mapping = vec![];
+    for (i, item) in v.labels.iter().enumerate() {
+        let name = item["label"].as_str()?;
+        if name != LABELS[i] || !item["asset_id"].is_string() {
+            return None;
+        }
+        let rank = item["local_rank"].as_u64().unwrap_or(u64::MAX);
+        local.push((
+            rank,
+            (
+                name.to_owned(),
+                item["local_score"].as_f64().map(|v| v / 100.),
+            ),
+        ));
+        mapping.push(name.to_owned());
+    }
+    local.sort_by_key(|(rank, _)| *rank);
+    let local = local.into_iter().map(|(_, pair)| pair).collect::<Vec<_>>();
+    Some(tidy_catalog::analysis::fusion::compare(
+        &local,
+        &mapping,
+        Some(&v.record.verdict),
+    ))
+}
 fn status(s: &mut Session) -> Result<Value> {
     sweep(s)?;
     let c = &s.catalog;
@@ -223,14 +255,14 @@ fn status(s: &mut Session) -> Result<Value> {
         let seen = s.review.visible.get(&r.request_id).filter(|row| {
             row.seq == seq && matches!(r.state.as_str(), "ranked" | "cached" | "abstained")
         });
-        let seen = match seen {
-            Some(v)
-                if v.record.valid(c, at)?
-                    && store
-                        .as_ref()
-                        .is_some_and(|db| db.current(&v.record).unwrap_or(false)) =>
-            {
-                Some(v)
+        let seen = match (seen, store.as_ref()) {
+            (Some(v), Some(db)) => {
+                // Even an A → B → A provider rotation invalidates A's old
+                // ranks. Require the exact live sidecar and catalog receipt.
+                match db.record(c, &v.record.set, at)? {
+                    Some(current) if current.receipt()? == v.record.receipt()? => Some(v),
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -254,7 +286,7 @@ fn status(s: &mut Session) -> Result<Value> {
                 .then_some("当前会话无法展示建议，请核对费用。查看已有缓存不会重新发送。")
         });
         jobs.push(json!({"plan_id":r.plan_id,"request_id":r.request_id,"number":r.request_no+1,
-           "version":r.version,"state":r.state,"note":row_note,"charge_state":charge.map(|q|&q.state),"budget_day":charge.map(|q|&q.budget_day),"labels":labels,"scope":scope,"result":seen.map(|v|&v.record.verdict),
+           "version":r.version,"state":r.state,"note":row_note,"charge_state":charge.map(|q|&q.state),"budget_day":charge.map(|q|&q.budget_day),"labels":labels,"scope":scope,"result":seen.map(|v|&v.record.verdict),"fusion":seen.and_then(opinions),
            "expires_at":page.map(|p|p.expires),"amount_micro":charge.map_or(0,|q|q.settled_micros.unwrap_or(q.reserved_micros)),
            "input_tokens":charge.and_then(|q|q.prompt_tokens),"output_tokens":charge.and_then(|q|q.completion_tokens)}));
     }

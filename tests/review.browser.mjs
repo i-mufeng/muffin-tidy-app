@@ -176,6 +176,7 @@ try {
             state.unknown_micro=25000;job.state="unknown";
           } else if (window.abstain) {
             job.state="abstained";job.result={reason:"too_similar"};
+            job.fusion={ local:"B", cloud:null, fused:null, reason:"abstain", disagreement:false, scores:[], order:[] };
           } else {
             job.state="ranked";
             job.result={order:job.labels.map(l=>l.label).reverse(),evidence:job.labels.map(l=>({
@@ -255,6 +256,32 @@ try {
   await click("相似与评分");await idle();
   await prepare();
   await page.getByText(/与本地首选不同/).first().waitFor();
+  // The native decision is scoped to one complete, fresh, static label set.
+  await page.evaluate(() => {
+    const ranked=(labels,order,fused,scores,reason="shadow",scope="cover_only",state="ranked")=>({
+      plan_id:"advice",request_id:crypto.randomUUID(),number:1,state,scope,amount_micro:0,
+      labels:[...labels].map(label=>({label,name:label+".jpg"})),
+      result:{order:[...order]},
+      fusion:{local:"A",cloud:order[0],fused:fused[0]||null,order:[...fused],scores,reason,disagreement:true},
+    });
+    window.reviewState.jobs=[
+      ranked("AB","BA","",[],"pair"),
+      ranked("ABC","BCA","BAC",[.675,.65,.175]),
+      ranked("ABCD","BDCA","BACD",[.783,.65,.333,.233],"shadow","cover_only","cached"),
+      ranked("ABC","BAC","",[],"unscored"),
+      ranked("ABC","BAC","AAD",[.9,.8,.7]),
+      ranked("ABC","BAC","ABC",[.8,.65,.05],"shadow","with_frames"),
+      ranked("ABC","BAC","ABC",[.8,.65,.05],"shadow","cover_only","stale"),
+    ];
+  });
+  await click("刷新记录");
+  await page.getByText(/两项只并列比较/).waitFor();
+  await page.getByText(/模拟融合 · B › A › C ·/).waitFor();
+  await page.getByText(/B 0.783 · A 0.650/).waitFor();
+  await page.getByText(/本地评分不完整/).waitFor();
+  await page.getByText(/动态附帧结果独立展示/).waitFor();
+  assert.equal(await page.getByText(/模拟融合/).count(),2);
+  assert.equal((await calls("review_advance")).length,3);
   await click("下一批");
   await page.getByLabel("第 10 组加入本批").uncheck();
   await click("本批留在本机");
@@ -329,6 +356,8 @@ try {
   await set({unknown:false,abstain:true});
   await click("预演本批 1 组");await confirm(4);await click("发送第 1 组");
   await page.getByText(/差别太小/).waitFor();
+  await page.getByRole("region",{name:"复评任务"}).getByText(/B · 组内原第 2 项 · .*（本地首选）/).waitFor();
+  assert.equal(await page.getByText(/模拟融合/).count(),0);
   await back();
   await click("清空勾选");await click("勾选本页可见照片");
   await prepare();

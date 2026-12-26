@@ -2,7 +2,7 @@
   <section class="lib-box lib-stack" aria-label="本地 AI 初筛">
     <VisionPackage label="本地 AI 初筛" :running="running" @clear="clear">
       <template #intro>
-        <p class="lib-muted">只在大组里尝试补入构图不同的照片。保留固定项和技术首选，不判断闭眼或个人喜好。
+        <p class="lib-muted">大组可补入构图不同的照片。已启用的语义偏好只使用同版模型包，保留固定项和技术首选。
           请先完成常规分析。临时结果只供对照，不更改筛选决定。</p>
       </template>
       <template #default="{ config }">
@@ -79,8 +79,13 @@ function expand(i: number) {
   else expanded.value.add(i);
 }
 function visible(g: CandidateGroup, i: number) {
-  return expanded.value.has(i) || !g.candidates.length ? g.members :
-    g.candidates.flatMap(id => g.members.filter(m => m.asset.asset_id === id));
+  if (expanded.value.has(i) || !g.candidates.length) return g.members;
+  // Native candidate order assigns slots, including manual swaps and pins.
+  // The remaining members are already sorted by the active local model.
+  const ranked = g.members.filter(m => g.candidates.includes(m.asset.asset_id));
+  const manual = g.candidates.flatMap(id => ranked.filter(m => m.asset.asset_id === id
+    && (m.selection === "人工选择" || m.selection === "手动固定")));
+  return [...manual, ...ranked.filter(m => !manual.includes(m))];
 }
 </script>
 

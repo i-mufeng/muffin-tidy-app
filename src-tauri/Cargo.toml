@@ -16,8 +16,8 @@ tauri-build = { version = "2.7.0", features = [] }
 crc32fast = "1.5"
 moxcms = "0.8.1"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
-tidy-core = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "bc7a7427060b122dc58252c47cea5213fe79f7e9" }
-tidy-catalog = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "bc7a7427060b122dc58252c47cea5213fe79f7e9" }
+tidy-core = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "98c28a704b066271a4073b718ba24532e7f42d9f" }
+tidy-catalog = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "98c28a704b066271a4073b718ba24532e7f42d9f" }
 tauri = { version = "2.12.0", features = [] }
 tauri-plugin-opener = "2.6.0"
 tauri-plugin-dialog = "2.8.0"
@@ -45,7 +45,7 @@ http-range = "0.1.5"
 
 [dev-dependencies]
 filetime = "0.2.29"
-tidy-fixtures = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "bc7a7427060b122dc58252c47cea5213fe79f7e9" }
+tidy-fixtures = { git = "https://github.com/i-mufeng/muffin-tidy.git", rev = "98c28a704b066271a4073b718ba24532e7f42d9f" }
 
 # Windows: WIC for HEIC / RAW decoding, Shell thumbnail for video first-frame
 [target.'cfg(windows)'.dependencies]

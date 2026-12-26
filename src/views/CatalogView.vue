@@ -42,6 +42,7 @@
     <CatalogBackup v-else-if="lib.panel === 'backup'" />
     <CatalogInbox v-else-if="lib.panel === 'inbox'" />
     <CatalogTrials v-else-if="lib.panel === 'trials'" />
+    <CatalogPersonal v-else-if="lib.panel === 'personal'" />
     <CatalogAnalysis v-else-if="lib.panel === 'analysis'" />
     <section v-else-if="lib.panel === 'review'" class="lib-screen">
       <ReviewWorkspace :source="settings" setup-only @back="lib.panel = 'browse'" />
@@ -62,6 +63,7 @@ import CatalogIntake from "../components/catalog/CatalogIntake.vue";
 import CatalogExport from "../components/catalog/CatalogExport.vue";
 import CatalogBackup from "../components/catalog/CatalogBackup.vue";
 import CatalogTrials from "../components/catalog/CatalogTrials.vue";
+import CatalogPersonal from "../components/catalog/CatalogPersonal.vue";
 import ReviewWorkspace from "../components/catalog/ReviewWorkspace.vue";
 import type { ReviewSource } from "../lib/review";
 import CatalogAnalysis from "../components/catalog/CatalogAnalysis.vue";
@@ -78,7 +80,8 @@ const settings = computed<ReviewSource>(() => ({
 }));
 const tabs = computed(() => [
   { id: "browse", label: "浏览照片" }, { id: "intake", label: lib.workset ? "迁入工作集" : "接收原件" },
-  { id: "inbox", label: "无线收件箱" }, { id: "trials", label: "全组盲评" }, { id: "analysis", label: "相似与评分" },
+  { id: "inbox", label: "无线收件箱" }, { id: "trials", label: "全组盲评" },
+  { id: "personal", label: "个人审美" }, { id: "analysis", label: "相似与评分" },
   { id: "review", label: "复评设置" }, { id: "export", label: "本地导出" },
   { id: "publish", label: "发布到 Immich" }, { id: "backup", label: "备份与核验" },
   { id: "protection", label: "自动保护" },

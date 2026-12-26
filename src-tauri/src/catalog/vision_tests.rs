@@ -5,6 +5,8 @@ use crate::vision::cache::Cache;
 use filetime::{set_file_mtime, FileTime};
 use std::fs;
 
+mod personal;
+
 fn seal_dev(
     call: &impl Fn(&str, Value) -> Result<Value>,
     before: &Value,

@@ -30,18 +30,17 @@
       </div>
       <p v-if="job.note" class="lib-warning">{{ job.note }}</p>
       <p v-if="!setupOnly && job.labels?.length" class="lib-muted">
-        <span v-for="item in job.labels" :key="item.label">{{ item.label }} · <template v-if="item.selection_no">组内原第 {{ item.selection_no }} 项 · </template>{{ item.name }}{{ item.local_rank === 1 ? "（本地首选）" : "" }}<span
+        <span v-for="item in job.labels" :key="item.label">{{ item.label }} · <template v-if="item.selection_no">组内原第 {{ item.selection_no }} 项 · </template>{{ item.name }}{{ localFirst(job) === item.label ? "（本地首选）" : "" }}<span
           v-for="frame in item.frames" :key="frame.slot"> · 附帧 {{ frame.slot }}（{{ frameTime(frame) }}）</span>　</span>
       </p>
       <template v-if="!setupOnly && ['ranked','cached','abstained'].includes(job.state) && job.result">
         <p v-if="job.result.reason">模型弃权 · {{ abstain[job.result.reason] || "无法判断" }}。保留本地结果。</p>
         <template v-else-if="job.result.order?.length">
-          <p class="lib-good">云端建议 · {{ job.result.order.join(" › ") }}
-            <span v-if="first(job)"> · {{ first(job) === job.result.order[0] ? "与本地首选一致" : "与本地首选不同" }}</span>
-          </p>
-          <p v-for="item in job.result.evidence" :key="item.id">
-            {{ item.id }} · {{ evidenceSource(job, item.id, item.view) }} · {{ item.tags.map(tag => tags[tag] || "无法判断").join("、") }}
-          </p>
+          <ReviewOpinions :job="job">
+            <p v-for="item in job.result.evidence" :key="item.id">
+              {{ item.id }} · {{ evidenceSource(job, item.id, item.view) }} · {{ item.tags.map(tag => tags[tag] || "无法判断").join("、") }}
+            </p>
+          </ReviewOpinions>
         </template>
       </template>
     </section>
@@ -63,6 +62,7 @@
 
 <script setup lang="ts">
 import { computed, reactive } from "vue";
+import ReviewOpinions from "./ReviewOpinions.vue";
 import { frameTime, money, micros, reviewTime, type ReviewCharge, type ReviewJob, type ReviewStatus } from "../../lib/review";
 const props = defineProps<{
   status: ReviewStatus; busy: boolean; setupOnly?: boolean; planId?: string; expires?: number; sending?: string; stopping: Set<string>;
@@ -94,7 +94,12 @@ const jobs = computed(() => props.status.jobs.map(j =>
 const sent = computed(() => jobs.value.filter(j => ["sending","ranked","abstained","invalid","discarded"].includes(j.state)).length);
 const unknown = computed(() => jobs.value.filter(j => j.state === "unknown").length);
 const waiting = computed(() => jobs.value.filter(j => j.state === "reserved").length);
-const first = (job: ReviewJob) => job.labels?.find(i => i.local_rank === 1)?.label;
+function localFirst(job: ReviewJob) {
+  if (!job.result || !["ranked","cached","abstained"].includes(job.state)) return;
+  if (!job.fusion) return job.labels?.find(item => item.local_rank === 1)?.label;
+  // A ranked result has its own comparison. Abstentions have no cloud order.
+  if (job.result.reason) return job.fusion.local;
+}
 function evidenceSource(job: ReviewJob, id: string, view: string) {
   if (view === "cover") return "封面";
   const frame = job.labels?.find(item => item.label === id)?.frames?.find(f => "f" + f.slot === view);

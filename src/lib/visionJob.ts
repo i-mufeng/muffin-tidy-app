@@ -21,7 +21,8 @@ export function useVisionJob<T>() {
     completed.value = 0;
     error.value = "";
   }
-  async function start(action: "vision_analyze" | "trial_comparison", args: Record<string, unknown> | (() => Promise<Record<string, unknown>>)) {
+  async function start(action: "vision_analyze" | "trial_comparison" | "preference_fit" | "preference_test",
+    args: Record<string, unknown> | (() => Promise<Record<string, unknown>>)) {
     if (disposed || !lib.session || running.value || lib.busy) return;
     clear();
     const token = { session: lib.session.session, id: crypto.randomUUID() };
